@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { auth } from '@/lib/auth'
 import { forbidden, notFound, serverError, unauthorized, validationError } from '@/lib/api-responses'
@@ -6,8 +7,9 @@ import { checkPermission, PermissionError } from '@/lib/permissions'
 import { assertCameraScope, ScopeError } from '@/lib/scope-guard'
 import { logger } from '@/lib/logger'
 import { serviceAuthHeaders } from '@/lib/service-token'
+import { fruitQualityResultSchema } from '@/modules/analysis-records/schema'
+import { analysisRecordService } from '@/modules/analysis-records/service'
 import { cameraService } from '@/modules/camera/service'
-import { deriveAnalyticsRtspUrl } from '@/modules/camera/stream'
 import type { Role } from '@/lib/permissions'
 
 export const runtime = 'nodejs'
@@ -20,6 +22,7 @@ const pointSchema = z.object({
 })
 
 const requestSchema = z.object({
+  inputId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   corners: z.array(pointSchema).length(4),
   palletType: z.string().min(1).max(60),
   palletWidthMm: z.number().positive().nullable().optional(),
@@ -28,29 +31,46 @@ const requestSchema = z.object({
   maxCalibrationError: z.number().positive().default(3),
   minPalletOverlap: z.number().min(0).max(1).default(0.5),
   estimateFromMasks: z.boolean().default(false),
-  detailLevel: z.enum(['summary', 'detailed']).default('detailed'),
-  evaluatePerFruit: z.boolean().default(true),
-  filterOutsideRoi: z.boolean().default(false),
 })
 
 type Params = { params: Promise<{ id: string }> }
 
-type FruitInputPayload = {
+type FruitJob = {
   id: string
-  width: number
-  height: number
-  preview_url: string
-  allow_unsafe_resize?: boolean
+  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
+  camera_id: string
+  input_id: string
+  crop_box: number[]
+  error?: string
+  result?: Record<string, unknown>
 }
 
-/**
- * Start fruit sizing and fruit quality on one shared captured frame.
- *
- * The fruit service captures and normalizes the frame once. That exact JPEG is
- * then used by both models: the sizing job reads the stored captured frame and
- * the quality service receives the same bytes with the user's pallet polygon.
- */
+async function upstreamJson<T>(response: Response, fallback: string): Promise<T> {
+  const body = await response.json().catch(() => null)
+  if (!response.ok || body?.data == null) {
+    throw new Error(typeof body?.detail === 'string' ? body.detail : fallback)
+  }
+  return body.data as T
+}
+
+async function waitForCounting(
+  initial: FruitJob, readJob: () => Promise<FruitJob>, signal: AbortSignal,
+) {
+  let job = initial
+  while (['queued', 'running', 'cancelling'].includes(job.status)) {
+    await delay(1500, undefined, { signal })
+    job = await readJob()
+  }
+  if (job.status !== 'completed' || !job.result) {
+    throw new Error(job.error || 'شمارش و اندازه‌گیری میوه کامل نشد')
+  }
+  return job.result
+}
+
 export async function POST(req: NextRequest, { params }: Params) {
+  const stop = new AbortController()
+  const signal = AbortSignal.any([req.signal, stop.signal, AbortSignal.timeout(540_000)])
+  let cancelCounting: (() => Promise<Response>) | undefined
   try {
     const session = await auth()
     if (!session) return unauthorized()
@@ -63,54 +83,16 @@ export async function POST(req: NextRequest, { params }: Params) {
     const camera = await cameraService.getById(id)
     if (!camera) return notFound()
     await assertCameraScope(session.user.id, session.user.role as Role, camera)
-    if (!camera.streamUrl) {
-      return NextResponse.json({ error: 'برای این دوربین آدرس استریم تنظیم نشده است' }, { status: 409 })
-    }
-
     const fruitBase = (process.env.FRUIT_PIPELINE_API_URL ?? 'http://localhost:8010').replace(/\/+$/, '')
     const analyticsBase = (process.env.VIDEO_ANALYTICS_API_URL ?? 'http://localhost:8000').replace(/\/+$/, '')
     const authHeaders = serviceAuthHeaders(session.user)
     const request = parsed.data
 
-    const inputResponse = await fetch(`${fruitBase}/api/v1/stream-inputs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({
-        camera_id: camera.id,
-        stream_url: deriveAnalyticsRtspUrl(camera.streamUrl),
-        allow_unsafe_resize: request.allowUnsafeResize,
-      }),
-      signal: AbortSignal.timeout(20_000),
-    })
-    const inputBody: unknown = await inputResponse.json().catch(() => null)
-    if (!inputResponse.ok) {
-      logger.warn({ cameraId: camera.id, status: inputResponse.status, result: inputBody }, 'parallel fruit frame capture rejected')
-      return NextResponse.json(
-        { error: 'دریافت فریم مشترک برای پردازش موازی ممکن نشد', detail: inputBody },
-        { status: inputResponse.status },
-      )
-    }
-    const input = (inputBody as { data?: FruitInputPayload } | null)?.data
-    if (!input?.id || !input.preview_url) {
-      return NextResponse.json({ error: 'پاسخ سرویس میوه فریم معتبری برنگرداند' }, { status: 502 })
-    }
-
-    const previewResponse = await fetch(`${fruitBase}${input.preview_url}`, {
-      headers: authHeaders,
-      cache: 'no-store',
-      signal: AbortSignal.timeout(20_000),
-    })
-    if (!previewResponse.ok) {
-      logger.warn({ cameraId: camera.id, status: previewResponse.status }, 'parallel fruit frame preview unavailable')
-      return NextResponse.json({ error: 'خواندن فریم مشترک برای پردازش موازی ممکن نشد' }, { status: 502 })
-    }
-    const previewBytes = new Uint8Array(await previewResponse.arrayBuffer())
-
     const jobResponse = await fetch(`${fruitBase}/api/v1/jobs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
-        input_id: input.id,
+        input_id: request.inputId,
         camera_id: camera.id,
         corners: request.corners,
         pallet_type: request.palletType,
@@ -121,64 +103,78 @@ export async function POST(req: NextRequest, { params }: Params) {
         processing_mode: 'interval',
         inference_mode: 'sam_only',
         estimate_from_masks: request.estimateFromMasks,
-        resize_to_calibration: true,
+        resize_to_calibration: false,
         allow_unsafe_resize: request.allowUnsafeResize,
         use_captured_frame: true,
+        crop_to_pallet: true,
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal,
     })
-    const jobBody: unknown = await jobResponse.json().catch(() => null)
-    if (!jobResponse.ok) {
-      logger.warn({ cameraId: camera.id, status: jobResponse.status, result: jobBody }, 'parallel fruit sizing job rejected')
-      return NextResponse.json(
-        { error: 'شروع تحلیل میوه در حالت موازی ممکن نشد', detail: jobBody },
-        { status: jobResponse.status },
-      )
+    const job = await upstreamJson<FruitJob>(jobResponse, 'شروع شمارش و اندازه‌گیری میوه ممکن نشد')
+    const jobUrl = `${fruitBase}/api/v1/jobs/${encodeURIComponent(job.id)}`
+    cancelCounting = () => fetch(`${jobUrl}/cancel`, {
+      method: 'POST', headers: authHeaders, signal: AbortSignal.timeout(5_000),
+    })
+    if (job.camera_id !== camera.id || job.input_id !== request.inputId || job.crop_box?.length !== 4) {
+      throw new Error('فریم مشترک با دوربین و ورودی انتخاب‌شده مطابقت ندارد')
     }
 
-    const form = new FormData()
-    form.set('media', new Blob([previewBytes], { type: 'image/jpeg' }), 'parallel-frame.jpg')
-    form.set('num_frames', '1')
-    form.set('roi_polygon', JSON.stringify(request.corners.map(point => [point.x, point.y])))
-    form.set('evaluate_per_fruit', String(request.evaluatePerFruit))
-    form.set('filter_outside_roi', String(request.filterOutsideRoi))
-    // The parallel mode keeps both models resident; the caller decides when to release.
-    form.set('release_gpu_after', 'false')
+    const evaluateCrop = async () => {
+      const crop = await fetch(`${jobUrl}/artifacts/pallet_crop.png`, {
+        headers: authHeaders, cache: 'no-store', signal,
+      })
+      if (!crop.ok) throw new Error('خواندن برش مشترک پالت ممکن نشد')
+      const form = new FormData()
+      form.set('media', await crop.blob(), 'pallet-crop.png')
+      form.set('num_frames', '1')
+      const response = await fetch(`${analyticsBase}/api/v1/fruit-quality`, {
+        method: 'POST', headers: authHeaders, body: form, signal,
+      })
+      return upstreamJson<Record<string, unknown>>(response, 'ارزیابی کیفیت میوه ممکن نشد')
+    }
 
-    const qualityResponse = await fetch(`${analyticsBase}/api/v1/fruit-quality`, {
+    const [countingResult, quality] = await Promise.all([
+      waitForCounting(job, async () => upstreamJson<FruitJob>(
+        await fetch(jobUrl, { headers: authHeaders, cache: 'no-store', signal }),
+        'دریافت نتیجه شمارش میوه ممکن نشد',
+      ), signal),
+      evaluateCrop(),
+    ])
+    cancelCounting = undefined
+    const merged = await fetch(`${analyticsBase}/api/v1/fruit-quality/merge`, {
       method: 'POST',
-      headers: authHeaders,
-      body: form,
-      cache: 'no-store',
-      signal: AbortSignal.timeout(300_000),
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        quality: { ...quality, roi_crop_box: job.crop_box },
+        counting_result: countingResult,
+      }),
+      signal,
     })
-    const qualityBody: unknown = await qualityResponse.json().catch(() => null)
-    if (!qualityResponse.ok) {
-      const job = (jobBody as { data?: { id?: string } } | null)?.data
-      if (job?.id) {
-        await fetch(`${fruitBase}/api/v1/jobs/${job.id}/cancel`, {
-          method: 'POST',
-          headers: authHeaders,
-          signal: AbortSignal.timeout(5_000),
-        }).catch(() => null)
-      }
-      logger.warn({ cameraId: camera.id, status: qualityResponse.status, result: qualityBody }, 'parallel fruit quality rejected')
-      return NextResponse.json(
-        { error: 'ارزیابی کیفیت در حالت موازی ممکن نشد', detail: qualityBody },
-        { status: qualityResponse.status },
-      )
-    }
-
+    const combined = fruitQualityResultSchema.safeParse(
+      await upstreamJson(merged, 'ادغام نتیجه کیفیت و شمارش ممکن نشد'),
+    )
+    if (!combined.success) throw new Error('ساختار نتیجه ادغام‌شده معتبر نیست')
+    const record = await analysisRecordService.recordQualitySafely({
+      actor: { id: session.user.id, name: session.user.name },
+      source: 'LIVE',
+      target: { cameraId: camera.id, fieldId: camera.fieldId, marketId: camera.marketId, boothId: camera.boothId },
+      result: combined.data,
+    })
     return NextResponse.json({
-      data: {
-        input,
-        job: (jobBody as { data?: unknown } | null)?.data,
-        quality: (qualityBody as { data?: unknown } | null)?.data,
-      },
-    }, { status: 202 })
+      data: { jobId: job.id, countingResult, quality: combined.data, recordId: record?.id ?? null },
+    })
   } catch (error) {
+    stop.abort()
+    if (cancelCounting) {
+      try {
+        const cancelled = await cancelCounting()
+        if (!cancelled.ok) logger.warn({ status: cancelled.status }, 'parallel fruit counting cancellation rejected')
+      } catch (cancelError) {
+        logger.warn({ err: cancelError }, 'failed to cancel parallel fruit counting')
+      }
+    }
     if (error instanceof PermissionError || error instanceof ScopeError) return forbidden()
-    logger.error({ err: error }, 'failed to start parallel fruit analysis')
-    return serverError('شروع پردازش موازی تحلیل میوه ممکن نشد')
+    logger.error({ err: error }, 'parallel fruit analysis failed')
+    return serverError(error instanceof Error ? error.message : 'پردازش موازی تحلیل میوه ممکن نشد')
   }
 }
