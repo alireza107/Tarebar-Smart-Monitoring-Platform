@@ -146,6 +146,16 @@ temporarily restore the previous dashboard and job behavior, set
 `FRUIT_PIPELINE_LEGACY_DASHBOARD=true` and restart the app container. No old
 pipeline code or controls need to be restored from Git.
 
+Live analysis has two opt-in GPU modes. The default **sequential** mode runs
+SAM counting first, releases the counting model, then runs Qwen quality on the
+resulting per-fruit crops; it fits a 6 GB laptop GPU. The **parallel** mode
+captures one normalized frame, sends that exact frame to the counting job and
+to Qwen with the same user-selected pallet polygon, waits for both, then merges
+the region quality verdict onto every counted fruit through
+`POST /api/cameras/[id]/fruit-parallel` and
+`POST /api/cameras/[id]/fruit-parallel/merge`. Parallel mode needs enough VRAM
+for both models at once and does not release either model until the caller asks.
+
 ---
 
 ## Architecture

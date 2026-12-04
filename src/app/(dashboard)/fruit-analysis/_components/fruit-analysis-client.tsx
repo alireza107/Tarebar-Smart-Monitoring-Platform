@@ -134,9 +134,12 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const [evaluatePerFruit, setEvaluatePerFruit] = useState(true)
   const [filterOutsideRoi, setFilterOutsideRoi] = useState(false)
   const [autoRunQualityAfterCounting, setAutoRunQualityAfterCounting] = useState(false)
+  const [parallelProcessing, setParallelProcessing] = useState(false)
+  const [parallelMessage, setParallelMessage] = useState<string | null>(null)
   const [sequentialStepMessage, setSequentialStepMessage] = useState<string | null>(null)
   const recordedRuns = useRef(new Set<string>())
   const autoTriggeredQualityJobs = useRef(new Set<string>())
+  const parallelQuality = useRef<{ quality: FruitQualityResult; jobId: string } | null>(null)
 
   const cameras = useQuery<{ data: Camera[] }>({ queryKey: ['cameras'], queryFn: () => appJson('/api/cameras') })
   const calibrations = useQuery<{ data: Calibration[] }>({ queryKey: ['camera-calibrations'], queryFn: () => appJson('/api/camera-calibrations') })
@@ -199,6 +202,58 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const cancel = useMutation({
     mutationFn: () => fruitApiJson<{ data: FruitJob }>(`/api/v1/jobs/${jobId}/cancel`, { method: 'POST' }),
     onSuccess: response => queryClient.setQueryData(['fruit-job', jobId], response),
+  })
+  const startParallel = useMutation({
+    mutationFn: async (payload: Record<string, unknown>) => {
+      setParallelMessage('در حال دریافت یک فریم مشترک و اجرای همزمان مدل شمارش و مدل کیفیت…')
+      const response = await appJson<{ data: { input: InputPreview; job: FruitJob; quality: FruitQualityResult } }>(
+        `/api/cameras/${cameraId}/fruit-parallel`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      )
+      return response.data
+    },
+    onSuccess: data => {
+      const cameraName = liveCameras.find(camera => camera.id === cameraId)?.name ?? ''
+      parallelQuality.current = { quality: data.quality, jobId: data.job.id }
+      setInput(data.input)
+      setJobId(data.job.id)
+      setQualityReport({
+        result: data.quality,
+        recordId: null,
+        sourceLabel: `دوربین زنده: ${cameraName} · پردازش موازی`,
+        analyzedAt: new Date(),
+        previewUrl: data.quality.roi_crop_thumbnail ?? `${FRUIT_API_BASE}${data.input.preview_url}`,
+        palletPolygon: data.quality.pallet_polygon ?? points.map(point => [point.x, point.y]),
+        imageWidth: data.quality.image_width ?? data.input.width,
+        imageHeight: data.quality.image_height ?? data.input.height,
+        countedFruitsTotal: null,
+      })
+      setParallelMessage('کیفیت روی فریم مشترک آماده شد؛ شمارش و اندازه‌گیری در حال تکمیل است…')
+    },
+    onError: () => setParallelMessage(null),
+  })
+  const mergeParallel = useMutation({
+    mutationFn: async ({ quality: regionQuality, countingResult, jobId: countingJobId }: { quality: FruitQualityResult; countingResult: FruitResult; jobId: string }) => {
+      const response = await appJson<{ data: FruitQualityResult; recordId: string | null }>(
+        `/api/cameras/${cameraId}/fruit-parallel/merge`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quality: regionQuality,
+            countingResult: { ...countingResult, job_id: countingJobId },
+            filterOutsideRoi,
+          }),
+        },
+      )
+      return response
+    },
+    onSuccess: response => {
+      setQualityReport(previous => previous ? { ...previous, result: response.data, recordId: response.recordId } : previous)
+      queryClient.invalidateQueries({ queryKey: ['fruit-quality-history'] })
+      setParallelMessage(null)
+    },
+    onError: () => setParallelMessage(null),
   })
   const quality = useMutation({
     mutationFn: async (overrideCounting?: { result: FruitResult; jobId: string }): Promise<QualityReport> => {
@@ -360,6 +415,25 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
     const data = new FormData(event.currentTarget)
     const customPallet = palletType === 'custom'
     const legacyMaxFrames = data.get('max_frames')
+    if (parallelProcessing && mode === 'live') {
+      parallelQuality.current = null
+      startParallel.mutate({
+        corners: points,
+        palletType,
+        palletWidthMm: customPallet ? Number(data.get('pallet_width_mm')) : null,
+        palletLengthMm: customPallet ? Number(data.get('pallet_length_mm')) : null,
+        allowUnsafeResize: input.allow_unsafe_resize,
+        maxCalibrationError: Number(data.get('max_calibration_error')),
+        minPalletOverlap: Number(data.get('min_pallet_overlap')),
+        estimateFromMasks: input.allow_unsafe_resize,
+        detailLevel: detailedQuality ? 'detailed' : 'summary',
+        evaluatePerFruit,
+        filterOutsideRoi,
+      })
+      return
+    }
+    parallelQuality.current = null
+    setParallelMessage(null)
     const payload = {
       input_id: input.id,
       camera_id: cameraId,
@@ -390,9 +464,20 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const selectedCalibration = latestByCamera.get(cameraId)
   const jobIsActive = ['queued', 'running', 'cancelling'].includes(currentJob?.status ?? '')
   useEffect(() => {
+    if (currentJob?.status !== 'failed' && currentJob?.status !== 'cancelled') return
+    parallelQuality.current = null
+    setParallelMessage(null)
+  }, [currentJob?.status])
+  useEffect(() => {
     if (!result || !jobId) return
     setMeasurementReport({ result, jobId })
-    if (autoRunQualityAfterCounting && !autoTriggeredQualityJobs.current.has(jobId)) {
+    const parallelPending = parallelQuality.current?.jobId === jobId
+    if (parallelPending && parallelQuality.current) {
+      const regionQuality = parallelQuality.current.quality
+      parallelQuality.current = null
+      mergeParallel.mutate({ quality: regionQuality, countingResult: result, jobId })
+    }
+    if (!parallelPending && !parallelProcessing && autoRunQualityAfterCounting && !autoTriggeredQualityJobs.current.has(jobId)) {
       autoTriggeredQualityJobs.current.add(jobId)
       setUseCountingForQuality(true)
       quality.mutate({ result, jobId })
@@ -533,18 +618,26 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
           <NumberField label="طول پالت (میلی‌متر)" name="pallet_length_mm" min="1" step="0.1" required />
         </div>}
       </div>
-      {(start.error || job.error || cancel.error) && <p className="text-sm text-red-600">{(start.error ?? job.error ?? cancel.error)?.message}</p>}
+      {(start.error || job.error || cancel.error || startParallel.error || mergeParallel.error) && <p className="text-sm text-red-600">{(start.error ?? job.error ?? cancel.error ?? startParallel.error ?? mergeParallel.error)?.message}</p>}
+      {mode === 'live' && <label className={`flex items-start gap-2 rounded-lg border p-3 text-sm ${parallelProcessing ? 'border-emerald-300 bg-emerald-50 text-emerald-950' : 'bg-muted/20'}`}>
+        <input type="checkbox" checked={parallelProcessing} onChange={event => setParallelProcessing(event.target.checked)} className="mt-1 size-4" />
+        <span>
+          <span className="font-medium">پردازش موازی روی یک فریم مشترک (سرور GPU)</span>
+          <span className="mt-0.5 block text-xs text-muted-foreground">یک فریم از دوربین گرفته می‌شود و مدل شمارش و مدل کیفیت همزمان روی همان ناحیه برش‌خورده اجرا می‌شوند. نتیجه نهایی پس از پایان هر دو مدل ادغام می‌شود. برای لپ‌تاپ با حافظه کم، این گزینه را خاموش نگه دارید.</span>
+        </span>
+      </label>}
       <label className="flex items-start gap-2 rounded-lg border bg-muted/20 p-3 text-sm">
-        <input type="checkbox" checked={autoRunQualityAfterCounting} onChange={event => setAutoRunQualityAfterCounting(event.target.checked)} className="mt-1 size-4" />
+        <input type="checkbox" checked={autoRunQualityAfterCounting} onChange={event => setAutoRunQualityAfterCounting(event.target.checked)} disabled={parallelProcessing} className="mt-1 size-4" />
         <span>
           <span className="font-medium">اجرای ترتیبی خودکار: شمارش ← آزادسازی حافظه GPU ← ارزیابی کیفیت تک‌میوه با Qwen</span>
           <span className="mt-0.5 block text-xs text-muted-foreground">بلافاصله پس از پایان شمارش و ذخیره JSON، مدل شمارش از GPU آزاد شده و سرویس کیفیت روی برش میوه‌های داخل پالت اجرا می‌شود.</span>
         </span>
       </label>
+      {parallelMessage && <p className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950"><Loader2 className="size-4 animate-spin" />{parallelMessage}</p>}
       {currentJob && currentJob.status !== 'completed' && <div className={`rounded-lg border p-3 text-sm ${currentJob.status === 'failed' ? 'border-red-200 bg-red-50 text-red-700' : currentJob.status === 'cancelled' ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-sky-200 bg-sky-50 text-sky-800'}`}>{currentJob.status === 'failed' ? currentJob.error : currentJob.status === 'cancelled' ? <span className="flex items-center gap-2"><Ban className="size-4" />پردازش متوقف شد.</span> : <span className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />{currentJob.status === 'cancelling' ? 'در حال توقف پردازش…' : legacyDashboard ? 'مدل در حال تشخیص، قطعه‌بندی و اندازه‌گیری میوه‌هاست…' : 'تحلیل دوره‌ای فعال است؛ آخرین ماسک تا اجرای بعدی SAM نمایش داده می‌شود.'}</span>}</div>}
-      {currentJob && jobIsActive && live && <LivePreviewPanel jobId={currentJob.id} live={live} connected={connected} intervalMode={!legacyDashboard} />}
+      {currentJob && jobIsActive && live && <LivePreviewPanel jobId={currentJob.id} live={live} connected={connected} intervalMode={!legacyDashboard && !parallelProcessing} />}
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={points.length !== 4 || start.isPending || jobIsActive}><Play />{mode === 'live' ? 'شروع تحلیل زنده میوه' : 'شروع تحلیل میوه'}</Button>
+        <Button type="submit" disabled={points.length !== 4 || start.isPending || startParallel.isPending || jobIsActive}>{startParallel.isPending ? <Loader2 className="animate-spin" /> : <Play />}{parallelProcessing && mode === 'live' ? (startParallel.isPending ? 'در حال اجرای موازی دو مدل…' : 'اجرای موازی شمارش و کیفیت روی یک فریم مشترک') : mode === 'live' ? 'شروع تحلیل زنده میوه' : 'شروع تحلیل میوه'}</Button>
         {currentJob && ['queued', 'running'].includes(currentJob.status) && <Button type="button" variant="outline" onClick={() => cancel.mutate()} disabled={cancel.isPending}><Ban />{cancel.isPending ? 'در حال ارسال درخواست توقف…' : 'توقف پردازش'}</Button>}
       </div>
     </form>}
@@ -555,7 +648,7 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
     {measurementReport && <ResultView
       result={measurementReport.result}
       jobId={measurementReport.jobId}
-      isQualityRunning={quality.isPending}
+      isQualityRunning={quality.isPending || mergeParallel.isPending}
       onRunSequentialQuality={() => {
         setUseCountingForQuality(true)
         setAnalysisKind('quality')
