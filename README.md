@@ -146,6 +146,14 @@ temporarily restore the previous dashboard and job behavior, set
 `FRUIT_PIPELINE_LEGACY_DASHBOARD=true` and restart the app container. No old
 pipeline code or controls need to be restored from Git.
 
+The live **شمارش و تخمین اندازه** option supports sequential analysis on
+low-memory GPUs. After counting, the app releases SAM before running Qwen on
+individual fruit crops. The separate **شمارش و تخمین اندازه + کیفیت میوه**
+option runs SAM and Qwen concurrently on a shared crop from the frame the user
+annotated. `POST /api/cameras/[id]/fruit-parallel` returns the combined report
+after both finish. Quality in that report is estimated from the whole pallet
+crop. The server needs enough VRAM for both models at once.
+
 ---
 
 ## Architecture

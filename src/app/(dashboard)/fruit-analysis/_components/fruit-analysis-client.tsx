@@ -121,7 +121,8 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const [palletType, setPalletType] = useState('standard_large')
   const [inferenceMode, setInferenceMode] = useState<'sam_only' | 'detector'>('sam_only')
   const [inferenceIntervalMinutes, setInferenceIntervalMinutes] = useState(10)
-  const [analysisKind, setAnalysisKind] = useState<'quality' | 'measurement'>('quality')
+  const [analysisKind, setAnalysisKind] = useState<'quality' | 'measurement' | 'combined'>('quality')
+  const combinedMode = analysisKind === 'combined'
   const [qualityFile, setQualityFile] = useState<File | null>(null)
   const [qualityPreviewUrl, setQualityPreviewUrl] = useState<string | null>(null)
   const [qualityCameraId, setQualityCameraId] = useState('')
@@ -134,6 +135,9 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const [evaluatePerFruit, setEvaluatePerFruit] = useState(true)
   const [filterOutsideRoi, setFilterOutsideRoi] = useState(false)
   const [autoRunQualityAfterCounting, setAutoRunQualityAfterCounting] = useState(false)
+  const [combinedReport, setCombinedReport] = useState<{
+    countingResult: FruitResult; jobId: string; quality: QualityReport
+  } | null>(null)
   const [sequentialStepMessage, setSequentialStepMessage] = useState<string | null>(null)
   const recordedRuns = useRef(new Set<string>())
   const autoTriggeredQualityJobs = useRef(new Set<string>())
@@ -199,6 +203,39 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const cancel = useMutation({
     mutationFn: () => fruitApiJson<{ data: FruitJob }>(`/api/v1/jobs/${jobId}/cancel`, { method: 'POST' }),
     onSuccess: response => queryClient.setQueryData(['fruit-job', jobId], response),
+  })
+  const startParallel = useMutation({
+    mutationFn: async (run: { input: InputPreview; palletType: string; settings: Record<string, unknown> }) => {
+      const { data } = await appJson<{ data: {
+        countingResult: FruitResult; jobId: string; quality: FruitQualityResult; recordId: string | null
+      } }>(
+        `/api/cameras/${run.input.camera_id}/fruit-parallel`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...run.settings, palletType: run.palletType, inputId: run.input.id }),
+        },
+      )
+      const frameUrl = data.countingResult.frames[0]?.frame_image_url ?? run.input.preview_url
+      const previewUrl = await withServiceToken(fruitArtifactUrl(frameUrl)).catch(() => null)
+      return { ...data, previewUrl }
+    },
+    onSuccess: (data, run) => {
+      const cameraName = liveCameras.find(camera => camera.id === run.input.camera_id)?.name ?? ''
+      setCombinedReport({
+        countingResult: data.countingResult,
+        jobId: data.jobId,
+        quality: {
+          result: data.quality,
+          recordId: data.recordId,
+          sourceLabel: `دوربین زنده: ${cameraName} · پردازش موازی`,
+          analyzedAt: new Date(),
+          previewUrl: data.previewUrl,
+        },
+      })
+      saveMeasurementRun(data.countingResult, data.jobId, run.input.camera_id, run.palletType, 'interval')
+      queryClient.invalidateQueries({ queryKey: ['fruit-quality-history'] })
+    },
   })
   const quality = useMutation({
     mutationFn: async (overrideCounting?: { result: FruitResult; jobId: string }): Promise<QualityReport> => {
@@ -356,10 +393,27 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
 
   function runAnalysis(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!input || points.length !== 4) return
+    if (!input || points.length !== 4 || startParallel.isPending) return
     const data = new FormData(event.currentTarget)
     const customPallet = palletType === 'custom'
     const legacyMaxFrames = data.get('max_frames')
+    if (combinedMode) {
+      setCombinedReport(null)
+      startParallel.mutate({
+        input,
+        palletType,
+        settings: {
+          corners: points,
+          palletWidthMm: customPallet ? Number(data.get('pallet_width_mm')) : null,
+          palletLengthMm: customPallet ? Number(data.get('pallet_length_mm')) : null,
+          allowUnsafeResize: input.allow_unsafe_resize,
+          maxCalibrationError: Number(data.get('max_calibration_error')),
+          minPalletOverlap: Number(data.get('min_pallet_overlap')),
+          estimateFromMasks: input.allow_unsafe_resize,
+        },
+      })
+      return
+    }
     const payload = {
       input_id: input.id,
       camera_id: cameraId,
@@ -389,24 +443,21 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
   const result = currentJob?.result
   const selectedCalibration = latestByCamera.get(cameraId)
   const jobIsActive = ['queued', 'running', 'cancelling'].includes(currentJob?.status ?? '')
-  useEffect(() => {
-    if (!result || !jobId) return
-    setMeasurementReport({ result, jobId })
-    if (autoRunQualityAfterCounting && !autoTriggeredQualityJobs.current.has(jobId)) {
-      autoTriggeredQualityJobs.current.add(jobId)
-      setUseCountingForQuality(true)
-      quality.mutate({ result, jobId })
-    }
+  const combinedBusy = startParallel.isPending
+
+  function saveMeasurementRun(
+    result: FruitResult, jobId: string, runCameraId: string, runPalletType: string, processingMode: 'legacy' | 'interval',
+  ) {
     // Store the run summary once per job so it counts in the location's reports.
     if (recordedRuns.current.has(jobId)) return
     recordedRuns.current.add(jobId)
     const lastFrame = result.frames[result.frames.length - 1]
     recordRun.mutate({
-      cameraId,
+      cameraId: runCameraId,
       serviceJobId: jobId,
       source: mode === 'live' ? 'LIVE' : 'UPLOAD',
-      processingMode: legacyDashboard ? 'legacy' : 'interval',
-      palletType,
+      processingMode,
+      palletType: runPalletType,
       processedFrames: result.processed_frame_count,
       totalFruitObservations: result.total_fruit_observations,
       lastFruitCount: lastFrame?.num_fruits ?? null,
@@ -415,22 +466,36 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
       avgDiameterMm: result.average_fruit_size_mm?.equivalent_diameter ?? null,
       sizeStatistics: result.size_statistics ?? null,
     })
+  }
+
+  useEffect(() => {
+    if (!result || !jobId) return
+    setMeasurementReport({ result, jobId })
+    if (autoRunQualityAfterCounting && !autoTriggeredQualityJobs.current.has(jobId)) {
+      autoTriggeredQualityJobs.current.add(jobId)
+      setUseCountingForQuality(true)
+      quality.mutate({ result, jobId })
+    }
+    saveMeasurementRun(result, jobId, cameraId, palletType, legacyDashboard ? 'legacy' : 'interval')
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fire once per finished job
   }, [result, jobId])
 
   return <div className="space-y-6">
     <div>
       <h1 className="text-xl font-bold">{mode === 'live' ? 'تحلیل زنده میوه' : 'تحلیل میوه'}</h1>
-      <p className="mt-1 text-sm text-muted-foreground">ارزیابی کیفیت ظاهری با Qwen یا شمارش و تخمین اندازه را انتخاب کنید.</p>
+      <p className="mt-1 text-sm text-muted-foreground">{mode === 'live' ? 'کیفیت میوه، شمارش و تخمین اندازه، یا تحلیل ترکیبی را انتخاب کنید.' : 'ارزیابی کیفیت ظاهری با Qwen یا شمارش و تخمین اندازه را انتخاب کنید.'}</p>
     </div>
 
-    <div className="grid gap-3 sm:grid-cols-2">
-      <Button type="button" size="lg" variant={analysisKind === 'quality' ? 'default' : 'outline'} className="h-auto justify-start py-4" onClick={() => setAnalysisKind('quality')}>
+    <div className={mode === 'live' ? 'grid gap-3 sm:grid-cols-3' : 'grid gap-3 sm:grid-cols-2'}>
+      <Button type="button" size="lg" disabled={combinedBusy} variant={analysisKind === 'quality' ? 'default' : 'outline'} className="h-auto justify-start py-4" onClick={() => setAnalysisKind('quality')}>
         <BrainCircuit className="size-5" /><span className="text-right"><span className="block font-semibold">کیفیت میوه</span><span className="mt-1 block text-xs font-normal opacity-80">امتیاز تازگی با Qwen</span></span>
       </Button>
-      <Button type="button" size="lg" variant={analysisKind === 'measurement' ? 'default' : 'outline'} className="h-auto justify-start py-4" onClick={() => setAnalysisKind('measurement')}>
+      <Button type="button" size="lg" disabled={combinedBusy} variant={analysisKind === 'measurement' ? 'default' : 'outline'} className="h-auto justify-start py-4" onClick={() => setAnalysisKind('measurement')}>
         <Ruler className="size-5" /><span className="text-right"><span className="block font-semibold">شمارش و تخمین اندازه</span><span className="mt-1 block text-xs font-normal opacity-80">روش قبلی با کالیبراسیون</span></span>
       </Button>
+      {mode === 'live' && <Button type="button" size="lg" disabled={jobIsActive || start.isPending || quality.isPending} variant={combinedMode ? 'default' : 'outline'} className="h-auto justify-start whitespace-normal py-4" onClick={() => setAnalysisKind('combined')}>
+        <BrainCircuit className="size-5" /><span className="text-right"><span className="block font-semibold">شمارش و تخمین اندازه + کیفیت میوه</span><span className="mt-1 block text-xs font-normal opacity-80">پردازش موازی روی یک برش مشترک · سرور GPU</span></span>
+      </Button>}
     </div>
 
     {analysisKind === 'quality' && <section className="space-y-5 rounded-xl border bg-card p-5 shadow-sm">
@@ -480,12 +545,13 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
       </div>
     </section>}
 
-    {analysisKind === 'measurement' && <>
+    {(analysisKind === 'measurement' || combinedMode) && <>
     {!calibrations.isLoading && calibratedCameras.length === 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
       {mode === 'live' ? 'برای تحلیل زنده، یک دوربین دارای استریم را ' : 'برای تحلیل اندازه ابتدا باید یک دوربین را '}<Link href="/camera-calibration" className="font-semibold underline">کالیبره کنید</Link>.
     </div>}
 
     <form onSubmit={mode === 'live' ? prepareLiveFrame : submitUpload} className="space-y-4 rounded-xl border bg-card p-5 shadow-sm">
+      <fieldset disabled={combinedBusy} className="space-y-4">
       <h2 className="font-semibold">۱. انتخاب دوربین و {mode === 'live' ? 'دریافت فریم زنده' : 'ورودی'}</h2>
       <div className="grid gap-4 md:grid-cols-2">
         <div className="space-y-1.5"><Label htmlFor="fruit-camera">دوربین کالیبره‌شده</Label><select id="fruit-camera" value={cameraId} onChange={event => { setCameraId(event.target.value); setInput(null); setPoints([]) }} className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
@@ -501,6 +567,7 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
       </label>
       {(upload.error || prepareLive.error) && <p className="text-sm text-red-600">{(upload.error ?? prepareLive.error)?.message}</p>}
       <Button type="submit" disabled={!cameraId || upload.isPending || prepareLive.isPending}>{upload.isPending || prepareLive.isPending ? <Loader2 className="animate-spin" /> : mode === 'live' ? <Radio /> : <Upload />}{upload.isPending || prepareLive.isPending ? 'در حال آماده‌سازی فریم…' : mode === 'live' ? 'دریافت و نمایش فریم زنده' : 'بارگذاری و نمایش فریم'}</Button>
+      </fieldset>
     </form>
 
     {input && <form onSubmit={runAnalysis} className="space-y-5 rounded-xl border bg-card p-5 shadow-sm">
@@ -508,16 +575,16 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
       <div className="flex justify-center">
         <div className="relative inline-block max-w-full overflow-hidden rounded-lg border bg-black shadow-sm">
           <TokenImage src={`${FRUIT_API_BASE}${input.preview_url}`} alt="فریم انتخاب پالت" className="block h-auto max-h-[min(70vh,45rem)] max-w-full object-contain" />
-          <svg className="absolute inset-0 size-full cursor-crosshair" viewBox={`0 0 ${input.width} ${input.height}`} preserveAspectRatio="none" onClick={choosePoint} role="application" aria-label="انتخاب گوشه‌های پالت">
+          <svg className="absolute inset-0 size-full cursor-crosshair" viewBox={`0 0 ${input.width} ${input.height}`} preserveAspectRatio="none" onClick={combinedBusy ? undefined : choosePoint} role="application" aria-label="انتخاب گوشه‌های پالت">
             {points.length > 1 && <polyline points={points.map(point => `${point.x},${point.y}`).join(' ')} fill={points.length === 4 ? 'rgba(16,185,129,.18)' : 'none'} stroke="#10b981" strokeWidth={Math.max(2, input.width / 500)} />}
             {points.map((point, index) => <g key={index}><circle cx={point.x} cy={point.y} r={Math.max(6, input.width / 130)} fill="#10b981" stroke="white" strokeWidth={2} /><text x={point.x + 10} y={point.y - 10} fill="white" stroke="black" strokeWidth={0.8} fontSize={Math.max(16, input.width / 50)} paintOrder="stroke">{CORNER_LABELS[index]}</text></g>)}
           </svg>
         </div>
       </div>
-      <div className="flex items-center gap-3"><span className="text-sm">{points.length} از ۴ گوشه</span><Button type="button" variant="outline" size="sm" onClick={() => setPoints(current => current.slice(0, -1))} disabled={!points.length}><RotateCcw />حذف آخرین نقطه</Button></div>
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+      <div className="flex items-center gap-3"><span className="text-sm">{points.length} از ۴ گوشه</span><Button type="button" variant="outline" size="sm" onClick={() => setPoints(current => current.slice(0, -1))} disabled={!points.length || combinedBusy}><RotateCcw />حذف آخرین نقطه</Button></div>
+      <fieldset disabled={combinedBusy} className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-1.5"><Label htmlFor="pallet_type">نوع پالت</Label><select id="pallet_type" name="pallet_type" value={palletType} onChange={event => setPalletType(event.target.value)} className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="standard_large">استاندارد بزرگ (۱۲۰۰×۱۸۰۰)</option><option value="standard_small">استاندارد کوچک (۱۰۰۰×۱۲۰۰)</option><option value="custom">ابعاد دلخواه</option><option value="calibration_board">صفحه کالیبراسیون</option></select></div>
-        {legacyDashboard ? <>
+        {!combinedMode && (legacyDashboard ? <>
           <div className="space-y-1.5"><Label htmlFor="inference_mode">روش تشخیص</Label><select id="inference_mode" name="inference_mode" value={inferenceMode} onChange={event => setInferenceMode(event.target.value as 'sam_only' | 'detector')} className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="sam_only">فقط SAM (پیش‌فرض، بدون مدل تشخیص)</option><option value="detector">تشخیص‌گر + SAM (روش قبلی)</option></select></div>
           <NumberField label="فاصله فریم‌ها" name="frame_step" defaultValue="10" min="1" />
           <NumberField label={mode === 'live' ? 'حداکثر فریم زنده' : 'حداکثر فریم (اختیاری)'} name="max_frames" defaultValue={mode === 'live' ? '100' : undefined} min="1" required={mode === 'live'} />
@@ -525,34 +592,41 @@ export function FruitAnalysisClient({ mode = 'recorded', legacyDashboard = false
           <Label htmlFor="inference_interval_minutes">فاصله اجرای SAM (دقیقه)</Label>
           <Input id="inference_interval_minutes" name="inference_interval_minutes" type="number" min="1" max="60" step="1" required value={inferenceIntervalMinutes} onChange={event => setInferenceIntervalMinutes(Number(event.target.value))} />
           <p className="text-xs text-muted-foreground">از ۱ دقیقه تا ۱ ساعت؛ بدون ردیابی و با حفظ آخرین ماسک.</p>
-        </div>}
+        </div>)}
         <NumberField label="حداکثر خطای کالیبراسیون" name="max_calibration_error" defaultValue="3.0" min="0.1" step="0.1" />
         <NumberField label="حداقل همپوشانی با پالت" name="min_pallet_overlap" defaultValue="0.5" min="0" max="1" step="0.05" />
         {palletType === 'custom' && <div className="grid gap-4 md:col-span-2 md:grid-cols-2 lg:col-span-4">
           <NumberField label="عرض پالت (میلی‌متر)" name="pallet_width_mm" min="1" step="0.1" required />
           <NumberField label="طول پالت (میلی‌متر)" name="pallet_length_mm" min="1" step="0.1" required />
         </div>}
-      </div>
-      {(start.error || job.error || cancel.error) && <p className="text-sm text-red-600">{(start.error ?? job.error ?? cancel.error)?.message}</p>}
-      <label className="flex items-start gap-2 rounded-lg border bg-muted/20 p-3 text-sm">
+      </fieldset>
+      {combinedMode && startParallel.error && <p role="alert" className="text-sm text-red-600">{startParallel.error.message}</p>}
+      {!combinedMode && (start.error || job.error || cancel.error) && <p className="text-sm text-red-600">{(start.error ?? job.error ?? cancel.error)?.message}</p>}
+      {!combinedMode && <label className="flex items-start gap-2 rounded-lg border bg-muted/20 p-3 text-sm">
         <input type="checkbox" checked={autoRunQualityAfterCounting} onChange={event => setAutoRunQualityAfterCounting(event.target.checked)} className="mt-1 size-4" />
         <span>
           <span className="font-medium">اجرای ترتیبی خودکار: شمارش ← آزادسازی حافظه GPU ← ارزیابی کیفیت تک‌میوه با Qwen</span>
           <span className="mt-0.5 block text-xs text-muted-foreground">بلافاصله پس از پایان شمارش و ذخیره JSON، مدل شمارش از GPU آزاد شده و سرویس کیفیت روی برش میوه‌های داخل پالت اجرا می‌شود.</span>
         </span>
-      </label>
+      </label>}
+      {combinedBusy && <p role="status" className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950"><Loader2 className="size-4 animate-spin" />در حال تحلیل برش مشترک و ادغام نتیجه دو مدل…</p>}
       {currentJob && currentJob.status !== 'completed' && <div className={`rounded-lg border p-3 text-sm ${currentJob.status === 'failed' ? 'border-red-200 bg-red-50 text-red-700' : currentJob.status === 'cancelled' ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-sky-200 bg-sky-50 text-sky-800'}`}>{currentJob.status === 'failed' ? currentJob.error : currentJob.status === 'cancelled' ? <span className="flex items-center gap-2"><Ban className="size-4" />پردازش متوقف شد.</span> : <span className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />{currentJob.status === 'cancelling' ? 'در حال توقف پردازش…' : legacyDashboard ? 'مدل در حال تشخیص، قطعه‌بندی و اندازه‌گیری میوه‌هاست…' : 'تحلیل دوره‌ای فعال است؛ آخرین ماسک تا اجرای بعدی SAM نمایش داده می‌شود.'}</span>}</div>}
-      {currentJob && jobIsActive && live && <LivePreviewPanel jobId={currentJob.id} live={live} connected={connected} intervalMode={!legacyDashboard} />}
+      {!combinedMode && currentJob && jobIsActive && live && <LivePreviewPanel jobId={currentJob.id} live={live} connected={connected} intervalMode={!legacyDashboard} />}
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={points.length !== 4 || start.isPending || jobIsActive}><Play />{mode === 'live' ? 'شروع تحلیل زنده میوه' : 'شروع تحلیل میوه'}</Button>
+        <Button type="submit" disabled={points.length !== 4 || start.isPending || combinedBusy || jobIsActive || (combinedMode && (quality.isPending || prepareLive.isPending))}>{combinedBusy ? <Loader2 className="animate-spin" /> : <Play />}{combinedMode ? 'اجرای تحلیل ترکیبی' : mode === 'live' ? 'شروع تحلیل زنده میوه' : 'شروع تحلیل میوه'}</Button>
         {currentJob && ['queued', 'running'].includes(currentJob.status) && <Button type="button" variant="outline" onClick={() => cancel.mutate()} disabled={cancel.isPending}><Ban />{cancel.isPending ? 'در حال ارسال درخواست توقف…' : 'توقف پردازش'}</Button>}
       </div>
     </form>}
     </>}
 
-    {qualityReport && <QualityResultView result={qualityReport.result} context={qualityReport} />}
+    {combinedMode && combinedReport && <section className="space-y-4" aria-label="نتیجه تحلیل ترکیبی">
+      <h2 className="text-lg font-semibold">نتیجه تحلیل ترکیبی</h2>
+      <QualityResultView result={combinedReport.quality.result} context={combinedReport.quality} />
+      <ResultView result={combinedReport.countingResult} jobId={combinedReport.jobId} />
+    </section>}
+    {!combinedMode && qualityReport && <QualityResultView result={qualityReport.result} context={qualityReport} />}
     {analysisKind === 'quality' && <QualityHistory cameraId={mode === 'live' ? qualityCameraId || undefined : undefined} />}
-    {measurementReport && <ResultView
+    {!combinedMode && measurementReport && <ResultView
       result={measurementReport.result}
       jobId={measurementReport.jobId}
       isQualityRunning={quality.isPending}
