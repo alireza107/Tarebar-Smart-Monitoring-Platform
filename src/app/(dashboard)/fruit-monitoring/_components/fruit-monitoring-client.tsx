@@ -1,10 +1,10 @@
 'use client'
 
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { useSession } from 'next-auth/react'
-import { AlertTriangle, Apple, CalendarRange, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
+import { AlertTriangle, Apple, CalendarRange, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
 import { GlobalFilterBar } from '@/components/management/global-filter-bar'
 import { EmptyAnalytics, Panel } from '@/components/management/analytics-ui'
 import { useManagementFilters } from '@/stores/management-filters'
@@ -59,6 +59,7 @@ interface CameraReport {
     failures: number
   }
   flags: string[]
+  nextDueAt: string | null
 }
 
 interface Report {
@@ -128,6 +129,52 @@ function Metric({ title, value, suffix, icon: Icon }: { title: string; value: st
         <span className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary"><Icon className="size-4" /></span>
       </div>
     </article>
+  )
+}
+
+/** Live countdown to the next scheduled job for one camera. Ticks every second. */
+function NextJobClock({ nextDueAt, intervalMinutes }: { nextDueAt: string | null; intervalMinutes: number }) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1_000)
+    return () => clearInterval(id)
+  }, [])
+
+  if (!nextDueAt) return <span className="text-muted-foreground">—</span>
+
+  const dueMs = new Date(nextDueAt).getTime()
+  const diffMs = dueMs - now
+
+  if (diffMs <= 0) {
+    return (
+      <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+        <Clock className="size-3 shrink-0" />
+        در حال اجرا
+      </span>
+    )
+  }
+
+  const totalSeconds = Math.ceil(diffMs / 1_000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+
+  // Color shifts from muted → amber → green as the job approaches
+  const fractionRemaining = Math.min(1, diffMs / (intervalMinutes * 60_000))
+  const colorClass =
+    fractionRemaining > 0.5
+      ? 'text-muted-foreground'
+      : fractionRemaining > 0.15
+        ? 'text-amber-700'
+        : 'font-medium text-emerald-700'
+
+  return (
+    <span className={`inline-flex items-center gap-1 tabular-nums ${colorClass}`}>
+      <Clock className="size-3 shrink-0" />
+      {minutes > 0
+        ? `${minutes.toLocaleString('fa-IR')} دقیقه ${seconds.toLocaleString('fa-IR')} ثانیه`
+        : `${seconds.toLocaleString('fa-IR')} ثانیه`}
+    </span>
   )
 }
 
@@ -203,11 +250,12 @@ export function FruitMonitoringClient() {
 
           <Panel title="گزارش هر دوربین" description={`بازه ${data.range.from} تا ${data.range.to} · شمارش‌ها نمونه هستند و جمع زده نمی‌شوند`} action={<CalendarRange className="size-4 text-muted-foreground" />}>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[64rem] text-right text-xs">
+              <table className="w-full min-w-[72rem] text-right text-xs">
                 <thead className="border-b text-muted-foreground">
                   <tr>
                     <th className="p-2 font-medium">دوربین / مکان</th>
                     <th className="p-2 font-medium">آخرین نمونه</th>
+                    <th className="p-2 font-medium">نمونه بعدی</th>
                     <th className="p-2 font-medium">شمارش بازه (میانه / کمینه–بیشینه)</th>
                     <th className="p-2 font-medium">قطر میوه (میانه / میانگین)</th>
                     <th className="p-2 font-medium">کیفیت وزنی</th>
@@ -231,6 +279,10 @@ export function FruitMonitoringClient() {
                         </> : <span className="text-muted-foreground">بدون داده</span>}
                       </td>
                       <td className="p-2">
+                        <NextJobClock nextDueAt={camera.nextDueAt} intervalMinutes={camera.countIntervalMinutes} />
+                        <p className="mt-1 text-[11px] text-muted-foreground">هر {number(camera.countIntervalMinutes)} دقیقه</p>
+                      </td>
+                      <td className="p-2">
                         <p className="font-medium">{number(camera.counts.median)}</p>
                         <p className="mt-0.5 text-[11px] text-muted-foreground">{number(camera.counts.min)} تا {number(camera.counts.max)} · {number(camera.counts.samples)} نمونه</p>
                       </td>
@@ -246,14 +298,13 @@ export function FruitMonitoringClient() {
                       <td className="p-2">
                         <p className="font-medium">شمارش {number(camera.coverage.countPercent, 1)}٪</p>
                         <p className="mt-0.5 text-[11px] text-muted-foreground">کیفیت {camera.qualityEnabled ? `${number(camera.coverage.qualityPercent, 1)}٪` : 'غیرفعال'}</p>
-                        <p className="text-[11px] text-muted-foreground">هر {number(camera.countIntervalMinutes)} دقیقه</p>
                       </td>
                       <td className="p-2">
                         {camera.flags.length > 0 ? <div className="flex flex-wrap gap-1">{camera.flags.map(flag => <span key={flag} className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-900">{flag}</span>)}</div> : <span className="text-emerald-700">سالم</span>}
                       </td>
                     </tr>
                   ))}
-                  {data.cameras.length === 0 && <tr><td colSpan={7} className="p-6 text-center text-muted-foreground">دوربینی برای این فیلتر تنظیم نشده است.</td></tr>}
+                  {data.cameras.length === 0 && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">دوربینی برای این فیلتر تنظیم نشده است.</td></tr>}
                 </tbody>
               </table>
             </div>

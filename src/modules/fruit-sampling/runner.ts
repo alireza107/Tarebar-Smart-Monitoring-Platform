@@ -8,6 +8,45 @@ import { deriveAnalyticsRtspUrl } from '@/modules/camera/stream'
 import { fruitSamplingRepository } from './repository'
 import { runSizeStatistics, type FruitFrameLike } from './stats'
 
+/**
+ * FRUIT_SAMPLING_MODE controls how the scheduler runs counting and quality:
+ *
+ *   sequential_release  – SAM runs, quality runs after SAM finishes, both
+ *                         models are released from VRAM after each job.
+ *                         Best for GPUs with limited VRAM.
+ *                         Requires: FRUIT_PIPELINE_PRELOAD=false
+ *                                   FRUIT_PIPELINE_AUTO_RELEASE_GPU=true
+ *                                   VIDEO_INSIGHT_AUTO_RELEASE_GPU=true
+ *
+ *   sequential_resident – Same execution order, but models stay loaded in
+ *                         VRAM between runs (faster when runs are frequent).
+ *                         Requires: FRUIT_PIPELINE_PRELOAD=true
+ *                                   FRUIT_PIPELINE_AUTO_RELEASE_GPU=false
+ *                                   VIDEO_INSIGHT_PRELOAD=true
+ *                                   VIDEO_INSIGHT_AUTO_RELEASE_GPU=false
+ *
+ *   parallel_resident   – The pallet crop is written synchronously by the
+ *                         fruit-pipeline service the moment a job is created,
+ *                         before SAM starts. Quality can therefore start
+ *                         immediately; SAM and Qwen run concurrently and only
+ *                         the merge step waits for both. Models must stay
+ *                         loaded (resident) so both can run at the same time.
+ *                         Requires: FRUIT_PIPELINE_PRELOAD=true
+ *                                   FRUIT_PIPELINE_AUTO_RELEASE_GPU=false
+ *                                   VIDEO_INSIGHT_PRELOAD=true
+ *                                   VIDEO_INSIGHT_AUTO_RELEASE_GPU=false
+ */
+type SamplingMode = 'sequential_release' | 'sequential_resident' | 'parallel_resident'
+
+function resolveSamplingMode(): SamplingMode {
+  const raw = (process.env.FRUIT_SAMPLING_MODE ?? 'sequential_release').trim().toLowerCase()
+  if (raw === 'sequential_resident' || raw === 'parallel_resident') return raw
+  if (raw !== 'sequential_release') {
+    logger.warn({ value: raw }, 'Unknown FRUIT_SAMPLING_MODE; falling back to sequential_release')
+  }
+  return 'sequential_release'
+}
+
 export interface SamplingCamera {
   id: string
   name: string
@@ -76,6 +115,11 @@ async function waitForJob(jobUrl: string, headers: Record<string, string>): Prom
   }
 }
 
+/**
+ * Fetch the pallet crop that fruit-pipeline writes synchronously during job
+ * creation (before SAM starts), then run the quality model against it.
+ * Safe to call in parallel with waitForJob.
+ */
 async function evaluateQuality(jobUrl: string, headers: Record<string, string>) {
   const { analytics } = bases()
   const crop = await fetch(`${jobUrl}/artifacts/pallet_crop.png`, {
@@ -105,6 +149,7 @@ export async function executeSamplingRun(
   profile: ProfileWithCamera,
   options: { qualityRequested: boolean; trigger: 'SCHEDULED' | 'MANUAL' },
 ): Promise<{ ok: boolean; error?: string }> {
+  const mode = resolveSamplingMode()
   const { fruit, analytics } = bases()
   const headers = serviceAuthHeaders({ id: SYSTEM_ACTOR.id, role: 'ORG_ADMIN' })
   const camera = profile.camera
@@ -151,8 +196,51 @@ export async function executeSamplingRun(
     if (job.input_id !== input.id || job.camera_id !== camera.id) {
       throw new Error('فریم ثبت‌شده با دوربین مطابقت ندارد')
     }
+
     const jobUrl = `${fruit}/api/v1/jobs/${encodeURIComponent(job.id)}`
-    const completed = await waitForJob(jobUrl, headers)
+
+    // -------------------------------------------------------------------------
+    // pallet_crop.png is written synchronously by fruit-pipeline inside
+    // create_fruit_job, before SAM starts. Quality can therefore start
+    // immediately in parallel_resident mode without waiting for SAM.
+    // In sequential modes we await SAM first, then run quality after.
+    // -------------------------------------------------------------------------
+    let completed: FruitJob
+    let qualityRaw: Record<string, unknown> | null = null
+    let qualityError: string | null = null
+
+    const runQuality = options.qualityRequested && profile.qualityEnabled
+
+    if (mode === 'parallel_resident' && runQuality) {
+      // Both models run concurrently. SAM counts; Qwen scores the crop.
+      // The crop already exists on disk — no need to wait for SAM first.
+      let qualitySettled: { raw: Record<string, unknown> } | { error: string }
+      ;[completed, qualitySettled] = await Promise.all([
+        waitForJob(jobUrl, headers),
+        evaluateQuality(jobUrl, headers).then(
+          raw => ({ raw }),
+          (err: unknown) => ({ error: err instanceof Error ? err.message : 'ارزیابی کیفیت ناموفق بود' }),
+        ),
+      ])
+      if ('raw' in qualitySettled) {
+        qualityRaw = qualitySettled.raw
+      } else {
+        qualityError = qualitySettled.error
+        logger.warn({ err: qualityError, cameraId: camera.id }, 'parallel fruit quality failed')
+      }
+    } else {
+      // sequential_release or sequential_resident: SAM finishes first.
+      completed = await waitForJob(jobUrl, headers)
+      if (runQuality) {
+        try {
+          qualityRaw = await evaluateQuality(jobUrl, headers)
+        } catch (qualityFailure) {
+          qualityError = qualityFailure instanceof Error ? qualityFailure.message : 'ارزیابی کیفیت ناموفق بود'
+          logger.warn({ err: qualityFailure, cameraId: camera.id }, 'sequential fruit quality failed')
+        }
+      }
+    }
+
     const result = completed.result ?? {}
     const frames = result.frames ?? []
     const sizeStatistics = runSizeStatistics(frames)
@@ -186,15 +274,13 @@ export async function executeSamplingRun(
     )
 
     let qualityAssessmentId: string | null = null
-    let qualityError: string | null = null
-    if (options.qualityRequested && profile.qualityEnabled) {
+    if (qualityRaw !== null) {
       try {
-        const quality = await evaluateQuality(jobUrl, headers)
         const merged = await fetch(`${analytics}/api/v1/fruit-quality/merge`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({
-            quality: { ...quality, roi_crop_box: completed.crop_box ?? [] },
+            quality: { ...qualityRaw, roi_crop_box: completed.crop_box ?? [] },
             counting_result: result,
           }),
           signal: AbortSignal.timeout(120_000),
@@ -215,9 +301,9 @@ export async function executeSamplingRun(
           result: combined.data,
         })
         qualityAssessmentId = record?.id ?? null
-      } catch (qualityFailure) {
-        qualityError = qualityFailure instanceof Error ? qualityFailure.message : 'ارزیابی کیفیت ناموفق بود'
-        logger.warn({ err: qualityFailure, cameraId: camera.id }, 'scheduled fruit quality failed')
+      } catch (mergeFailure) {
+        qualityError = mergeFailure instanceof Error ? mergeFailure.message : 'ادغام کیفیت ناموفق بود'
+        logger.warn({ err: mergeFailure, cameraId: camera.id }, 'fruit quality merge failed')
       }
     }
 

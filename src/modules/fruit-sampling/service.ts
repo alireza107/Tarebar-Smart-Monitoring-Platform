@@ -378,6 +378,7 @@ export const fruitSamplingService = {
         },
         flags,
         lastError: profile.lastError,
+        nextDueAt: profile.nextDueAt?.toISOString() ?? null,
       }
     })
 
