@@ -141,7 +141,7 @@ export async function executeSamplingRun(
           inference_mode: 'sam_only',
           use_captured_frame: true,
           crop_to_pallet: true,
-          resize_to_calibration: false,
+          resize_to_calibration: true,
           allow_unsafe_resize: false,
         }),
         signal: AbortSignal.timeout(60_000),
