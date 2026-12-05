@@ -16,6 +16,7 @@ export async function register() {
   state[globalKey] = { running: false, started: true }
 
   const intervalMs = Math.max(10_000, Number(process.env.FRUIT_SAMPLING_TICK_INTERVAL_MS ?? 15_000))
+  const tickLimit = Math.max(1, Number(process.env.FRUIT_SAMPLING_TICK_LIMIT ?? 1))
   const { fruitSamplingService } = await import('@/modules/fruit-sampling/service')
   const { logger } = await import('@/lib/logger')
 
@@ -23,7 +24,7 @@ export async function register() {
     if (state[globalKey]?.running) return
     state[globalKey] = { running: true, started: true }
     try {
-      await fruitSamplingService.tick(1)
+      await fruitSamplingService.tick(tickLimit)
     } catch (error) {
       logger.error({ err: error }, 'fruit sampling scheduler loop failed')
     } finally {
