@@ -21,6 +21,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/spatial', label: 'نقشه حرارتی و رفتار مکانی', roles: ALL_ROLES, group: 'analytics' },
   { href: '/events', label: 'رویدادها', roles: ALL_ROLES, group: 'analytics' },
   { href: '/compare-locations', label: 'مقایسه مکان‌ها', roles: ALL_ROLES, group: 'analytics' },
+  { href: '/fruit-monitoring', label: 'پایش دوره‌ای میوه', roles: ALL_ROLES, group: 'analytics' },
   { href: '/reports', label: 'گزارش‌ها', roles: ALL_ROLES, group: 'analytics' },
   { href: '/locations', label: 'مدیریت نواحی', roles: ALL_ROLES, group: 'management' },
   { href: '/camera-calibration', label: 'کالیبراسیون دوربین', roles: ['ORG_ADMIN', 'FIELD_MANAGER'], group: 'management' },

@@ -108,6 +108,7 @@ export const analysisRecordService = {
       middlePercent: Math.round(result.distribution.middle),
       rottenPercent: Math.round(result.distribution.rotten),
       fruitCountEstimate: result.fruit_count_estimate,
+      evaluatedFruitsCount: result.evaluated_fruits_count ?? null,
       summaryFa: result.summary_fa,
       recommendationFa: result.recommendation_fa ?? null,
       detailLevel: result.detail_level ?? 'summary',
