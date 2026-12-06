@@ -7,6 +7,8 @@ import { useSession } from 'next-auth/react'
 import { AlertTriangle, Apple, CalendarRange, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
 import { GlobalFilterBar } from '@/components/management/global-filter-bar'
 import { EmptyAnalytics, Panel } from '@/components/management/analytics-ui'
+import { useTokenizedUrl } from '@/hooks/use-tokenized-url'
+import { FRUIT_API_BASE } from '@/lib/fruit-api'
 import { useManagementFilters } from '@/stores/management-filters'
 
 interface SizeSummary {
@@ -37,6 +39,7 @@ interface CameraReport {
     freshnessScore: number | null
     grade: string | null
     measurementMode: string | null
+    previewUrl: string | null
   } | null
   counts: { samples: number; latest: number | null; mean: number | null; median: number | null; min: number | null; max: number | null }
   size: { diameter_mm: SizeSummary | null } | null
@@ -178,6 +181,23 @@ function NextJobClock({ nextDueAt, intervalMinutes }: { nextDueAt: string | null
   )
 }
 
+/** One annotated frame from the latest sampling run, with every detected fruit. */
+function RunPreview({ url }: { url: string | null }) {
+  const fullUrl = url ? (url.startsWith('http') ? url : `${FRUIT_API_BASE}${url}`) : null
+  const src = useTokenizedUrl(fullUrl)
+  if (!url || !src) return null
+  return (
+    <a href={src} target="_blank" rel="noreferrer" className="mt-2 block w-fit">
+      <img
+        src={src}
+        alt="پیش‌نمایش میوه‌های شناسایی‌شده"
+        className="h-16 w-24 rounded border object-cover"
+        loading="lazy"
+      />
+    </a>
+  )
+}
+
 export function FruitMonitoringClient() {
   const { data: session } = useSession()
   const filters = useManagementFilters()
@@ -276,6 +296,7 @@ export function FruitMonitoringClient() {
                           <p className="font-medium">{number(camera.latest.fruitCount)} میوه</p>
                           <p className="mt-0.5 text-[11px] text-muted-foreground">{dateTime(camera.latest.at)}</p>
                           <p className="text-[11px] text-muted-foreground">{camera.latest.measurementMode === 'estimated' ? 'اندازه تخمینی' : camera.latest.measurementMode === 'calibrated' ? 'اندازه کالیبره' : '—'}</p>
+                          <RunPreview url={camera.latest.previewUrl} />
                         </> : <span className="text-muted-foreground">بدون داده</span>}
                       </td>
                       <td className="p-2">

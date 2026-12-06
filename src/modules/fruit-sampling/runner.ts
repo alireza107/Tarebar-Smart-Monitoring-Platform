@@ -13,6 +13,9 @@ import { runSizeStatistics, type FruitFrameLike } from './stats'
  *
  *   sequential_release  – SAM runs, quality runs after SAM finishes, both
  *                         models are released from VRAM after each job.
+ *                         The runner also calls each service's /gpu/release
+ *                         endpoint after every stage, so VRAM is freed even if
+ *                         the service-side env flags are missing.
  *                         Best for GPUs with limited VRAM.
  *                         Requires: FRUIT_PIPELINE_PRELOAD=false
  *                                   FRUIT_PIPELINE_AUTO_RELEASE_GPU=true
@@ -70,6 +73,7 @@ interface FruitJob {
     processed_frame_count?: number
     total_fruit_observations?: number
     measurement_mode?: string
+    preview_url?: string
     frames?: Array<FruitFrameLike & { num_fruits?: number }>
   }
 }
@@ -90,6 +94,31 @@ async function upstreamJson<T>(response: Response, fallback: string): Promise<T>
     throw new Error(typeof body?.detail === 'string' ? body.detail : fallback)
   }
   return body.data as T
+}
+
+/**
+ * Ask a model service to drop its weights and free CUDA memory immediately.
+ * sequential_release must not depend only on the service-side env flags: the
+ * orchestrator releases explicitly after each stage so VRAM is never held
+ * between runs even when a deployment forgets to set the variable.
+ */
+async function releaseGpuMemory(
+  baseUrl: string,
+  service: 'fruit-pipeline' | 'video-analytics',
+  headers: Record<string, string>,
+): Promise<void> {
+  try {
+    const response = await fetch(`${baseUrl}/api/v1/gpu/release`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!response.ok) {
+      logger.warn({ service, status: response.status }, 'GPU release request was rejected')
+    }
+  } catch (error) {
+    logger.warn({ err: error, service }, 'GPU release request failed')
+  }
 }
 
 function absoluteCorners(corners: Point[], width: number, height: number) {
@@ -186,6 +215,7 @@ export async function executeSamplingRun(
           inference_mode: 'sam_only',
           use_captured_frame: true,
           crop_to_pallet: true,
+          save_detection_crops: false,
           resize_to_calibration: true,
           allow_unsafe_resize: false,
         }),
@@ -231,12 +261,20 @@ export async function executeSamplingRun(
     } else {
       // sequential_release or sequential_resident: SAM finishes first.
       completed = await waitForJob(jobUrl, headers)
+      if (mode === 'sequential_release') {
+        // Free SAM VRAM before Qwen loads, so the two models never overlap.
+        await releaseGpuMemory(fruit, 'fruit-pipeline', headers)
+      }
       if (runQuality) {
         try {
           qualityRaw = await evaluateQuality(jobUrl, headers)
         } catch (qualityFailure) {
           qualityError = qualityFailure instanceof Error ? qualityFailure.message : 'ارزیابی کیفیت ناموفق بود'
           logger.warn({ err: qualityFailure, cameraId: camera.id }, 'sequential fruit quality failed')
+        } finally {
+          if (mode === 'sequential_release') {
+            await releaseGpuMemory(analytics, 'video-analytics', headers)
+          }
         }
       }
     }
@@ -319,6 +357,7 @@ export async function executeSamplingRun(
         : undefined,
       measurementRunId: measurement.id,
       qualityAssessmentId,
+      previewUrl: result.preview_url ?? null,
       error: qualityError,
     })
     await fruitSamplingRepository.markProfileSuccess(camera.id)
@@ -334,6 +373,13 @@ export async function executeSamplingRun(
     logger.error({ err: error, cameraId: camera.id, runId }, 'scheduled fruit sampling failed')
     return { ok: false, error: message }
   } finally {
+    if (mode === 'sequential_release') {
+      // Best-effort safety net: even a failed run must leave no model resident.
+      await Promise.all([
+        releaseGpuMemory(fruit, 'fruit-pipeline', headers),
+        releaseGpuMemory(analytics, 'video-analytics', headers),
+      ])
+    }
     if (inputId) {
       await fetch(`${fruit}/api/v1/stream-inputs/${encodeURIComponent(inputId)}`, {
         method: 'DELETE',

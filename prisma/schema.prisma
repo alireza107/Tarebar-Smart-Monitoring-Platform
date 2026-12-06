@@ -520,6 +520,7 @@ model FruitSamplingRun {
   processedFrames        Int                  @default(0)
   totalFruitObservations Int                  @default(0)
   sizeStatistics         Json?
+  previewUrl             String?
   measurementRunId       String?              @unique
   qualityAssessmentId    String?              @unique
   error                  String?              @db.Text

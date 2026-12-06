@@ -69,6 +69,7 @@ interface CameraReport {
     grade: string | null
     measurementMode: string | null
     status: FruitSamplingStatus
+    previewUrl: string | null
   } | null
   counts: { samples: number; latest: number | null; mean: number | null; median: number | null; min: number | null; max: number | null }
   size: RunSizeStatistics | null
@@ -353,6 +354,7 @@ export const fruitSamplingService = {
               grade: latest.qualityAssessment?.grade ?? null,
               measurementMode: latest.measurementMode,
               status: latest.status,
+              previewUrl: latest.previewUrl,
             }
           : null,
         counts: {
