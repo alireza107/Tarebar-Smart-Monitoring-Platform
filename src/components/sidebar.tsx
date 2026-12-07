@@ -6,7 +6,7 @@ import { useSession } from 'next-auth/react'
 import { NAV_ITEMS } from '@/lib/nav-permissions'
 import type { Role } from '@/lib/permissions'
 import {
-  Activity, BarChart3, BellRing, BrainCircuit, Building2, ChartNoAxesCombined,
+  Activity, Apple, BarChart3, BellRing, BrainCircuit, Building2, ChartNoAxesCombined,
   Camera, Film, GitCompareArrows, HeartPulse, LayoutDashboard, Map, Monitor,
   ShieldCheck, TimerReset,
 } from 'lucide-react'
@@ -22,6 +22,7 @@ const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   '/spatial': Map,
   '/events': BellRing,
   '/compare-locations': GitCompareArrows,
+  '/fruit-monitoring': Apple,
   '/reports': BarChart3,
   '/locations': Building2,
   '/system-health': HeartPulse,

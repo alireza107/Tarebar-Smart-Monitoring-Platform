@@ -23,11 +23,13 @@ export function ManagementReportsClient() {
   }, [state.locationType, state.locationId, state.from, state.to])
 
   const templates = [
+    { title: 'گزارش پایش دوره‌ای میوه', description: 'شمارش، اندازه و کیفیت تجمیعی همه پالت‌ها', icon: Apple, href: '/fruit-monitoring' },
     { title: 'گزارش تردد و تراکم', description: 'روند، اوج حضور و تغییر دوره‌ای', icon: BarChart3, href: '/traffic-density' },
     { title: 'گزارش صف و خدمت‌رسانی', description: 'زمان انتظار و تحقق SLA در سطح مکان', icon: TimerReset, href: '/queue-service' },
     { title: 'گزارش رفتار مکانی', description: 'الگوهای فعالیت و نقشه حرارتی', icon: Map, href: '/spatial' },
   ]
   const exports = [
+    { title: 'سوابق نمونه‌برداری دوره‌ای میوه', description: 'همه اجراهای زمان‌بندی‌شده با شمارش، اندازه و پوشش هر دوربین', icon: Apple, path: '/api/fruit-sampling/export' },
     { title: 'سوابق ارزیابی کیفیت میوه', description: 'همه ارزیابی‌های تازگی با عیوب، درجه و توصیه', icon: Apple, path: '/api/fruit-quality-assessments/export' },
     { title: 'سوابق تشخیص حادثه و نظافت', description: 'هر بازه پایش با نتیجه درگیری و وضعیت کف', icon: ShieldAlert, path: '/api/incident-checks/export' },
   ]

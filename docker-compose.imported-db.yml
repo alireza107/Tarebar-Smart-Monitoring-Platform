@@ -1,0 +1,13 @@
+# Optional local override for the copy of the deployment database.
+services:
+  fruit-pipeline:
+    gpus: all
+    environment:
+      FRUIT_PIPELINE_DEVICE: cuda
+    volumes:
+      - ../tarebar-deployment/models:/models:ro
+
+volumes:
+  pgdata:
+    external: true
+    name: tarebar-dev-imported-pgdata
