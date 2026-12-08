@@ -92,56 +92,6 @@ export const fruitSamplingRepository = {
       include: cameraInclude,
     }),
 
-  /**
-   * Atomically take the next due profile. `SKIP LOCKED` lets several app
-   * instances run the loop without two of them sampling the same camera, and
-   * the next due time is advanced from *now* so a missed window is never
-   * replayed as a burst.
-   */
-  claimDueProfile: async () => {
-    const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-      WITH due AS (
-        SELECT p.id
-        FROM "FruitCameraProfile" p
-        JOIN "Camera" c ON c.id = p."cameraId"
-        WHERE p.enabled = TRUE
-          AND p."nextDueAt" IS NOT NULL
-          AND p."nextDueAt" <= now()
-          AND c."deletedAt" IS NULL
-          AND c."streamUrl" IS NOT NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM "FruitSamplingRun" r
-            WHERE r."cameraId" = p."cameraId"
-              AND r.status IN ('QUEUED', 'RUNNING')
-          )
-        ORDER BY p."nextDueAt"
-        FOR UPDATE OF p SKIP LOCKED
-        LIMIT 1
-      )
-      UPDATE "FruitCameraProfile" p
-      SET "nextDueAt" = now() + make_interval(mins => p."countIntervalMinutes"),
-          "lastScheduledAt" = now(),
-          "updatedAt" = now()
-      FROM due
-      WHERE p.id = due.id
-      RETURNING p.id
-    `)
-    const id = rows[0]?.id
-    if (!id) return null
-    return db.fruitCameraProfile.findUnique({ where: { id }, include: cameraInclude })
-  },
-
-  /** A crashed process must not block its camera forever. */
-  failStaleRuns: (olderThan: Date) =>
-    db.fruitSamplingRun.updateMany({
-      where: { status: 'RUNNING', startedAt: { lt: olderThan } },
-      data: {
-        status: 'FAILED',
-        finishedAt: new Date(),
-        error: 'اجرای قبلی بدون نتیجه پایان یافت (restart یا timeout)',
-      },
-    }),
-
   createRun: (data: Prisma.FruitSamplingRunUncheckedCreateInput) =>
     db.fruitSamplingRun.create({ data }),
 

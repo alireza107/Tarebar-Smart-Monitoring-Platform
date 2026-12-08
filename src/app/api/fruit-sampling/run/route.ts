@@ -10,11 +10,16 @@ import type { Role } from '@/lib/permissions'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
-export const maxDuration = 600
+/** Enqueue only: no model call happens in this request. */
+export const maxDuration = 30
 
 const requestSchema = z.object({ cameraId: z.string().min(1) })
 
-/** Manual "sample now" for one camera; it does not change the schedule. */
+/**
+ * Manual "sample now" for one camera. Creates a QUEUED run and returns at once;
+ * the backend scheduler claims it in a reserved slot. It does not change the
+ * schedule.
+ */
 export async function POST(req: NextRequest) {
   try {
     const session = await auth()
@@ -27,13 +32,13 @@ export async function POST(req: NextRequest) {
       session.user.role as Role,
       parsed.data.cameraId,
     )
-    return NextResponse.json({ data: result }, { status: result.ok ? 200 : 502 })
+    return NextResponse.json({ data: result }, { status: 202 })
   } catch (error) {
     if (error instanceof PermissionError || error instanceof ScopeError) return forbidden()
     if (error instanceof Error && error.message) {
       return NextResponse.json({ error: error.message }, { status: 400 })
     }
-    logger.error({ err: error }, 'manual fruit sampling failed')
+    logger.error({ err: error }, 'manual fruit sampling enqueue failed')
     return serverError()
   }
 }

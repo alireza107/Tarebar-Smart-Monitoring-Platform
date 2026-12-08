@@ -5,13 +5,57 @@ import { logger } from '@/lib/logger'
 import type { Role } from '@/lib/permissions'
 import { assertCameraScope } from '@/lib/scope-guard'
 import { cameraService } from '@/modules/camera/service'
+import { analysisRecordService } from '@/modules/analysis-records/service'
+import {
+  fruitQualityResultSchema,
+  type CreateMeasurementRunDto,
+} from '@/modules/analysis-records/schema'
 import {
   fruitSamplingRepository,
   visibleCameraWhere,
 } from './repository'
-import { executeSamplingRun } from './runner'
 import type { FruitProfileWriteDto, FruitSamplingReportQuery } from './schema'
 import { poolSizeStatistics, type RunSizeStatistics } from './stats'
+
+const SYSTEM_ACTOR = { id: 'system', name: 'زمان‌بند تحلیل میوه' }
+
+/**
+ * First sample slot for a freshly enabled profile. A stable per-camera offset
+ * spreads a fleet that is enabled together; a fixed `now + 5s` would make every
+ * camera start at the same instant. The backend recomputes later slots with its
+ * own phase and jitter.
+ */
+export function firstDueAt(cameraId: string, intervalMinutes: number, now = Date.now()): Date {
+  const intervalMs = Math.max(60_000, intervalMinutes * 60_000)
+  let hash = 2166136261
+  for (let index = 0; index < cameraId.length; index += 1) {
+    hash ^= cameraId.charCodeAt(index)
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  const floorMs = Math.min(60_000, intervalMs - 1)
+  const offset = floorMs + (hash % Math.max(1, intervalMs - floorMs))
+  return new Date(now + offset)
+}
+
+/** Payload the backend worker posts when a run reaches a terminal state. */
+export interface FruitRunFinishDto {
+  status: 'SUCCEEDED' | 'FAILED'
+  startedAt: string
+  finishedAt: string
+  count: {
+    fruit_count?: number | null
+    processed_frames?: number
+    total_observations?: number
+    measurement_mode?: string | null
+    size_statistics?: Record<string, unknown> | null
+    preview_url?: string | null
+    service_job_id?: string
+  } | null
+  quality: Record<string, unknown> | null
+  countArtifactRef: string | null
+  qualityArtifactRef: string | null
+  error: string | null
+}
 
 interface SamplingProfileView {
   id: string
@@ -138,12 +182,6 @@ function weightedQuality(
   return aggregate
 }
 
-function qualityDue(now: Date, countInterval: number, qualityInterval: number): boolean {
-  if (qualityInterval % countInterval !== 0) return false
-  const slot = Math.floor(now.getTime() / (countInterval * 60_000))
-  return slot % (qualityInterval / countInterval) === 0
-}
-
 function profileView(profile: NonNullable<Awaited<ReturnType<typeof fruitSamplingRepository.findProfile>>>): SamplingProfileView {
   const camera = profile.camera
   const calibration = camera.calibrations[0] ?? null
@@ -215,44 +253,16 @@ export const fruitSamplingService = {
     const profile = await fruitSamplingRepository.upsertProfile(
       cameraId,
       data,
-      data.enabled ? new Date(Date.now() + 5_000) : null,
+      data.enabled ? firstDueAt(cameraId, data.countIntervalMinutes) : null,
     )
     return profileView(profile)
   },
 
-  /** Claim and process at most `limit` due cameras. Safe to call on a timer. */
-  async tick(limit = 1) {
-    const results: Array<{ cameraId: string; ok: boolean; error?: string }> = []
-    const jobTimeout = Number(process.env.FRUIT_SAMPLING_JOB_TIMEOUT_MS ?? 300_000)
-    await fruitSamplingRepository.failStaleRuns(new Date(Date.now() - jobTimeout - 120_000))
-    for (let index = 0; index < limit; index += 1) {
-      const profile = await fruitSamplingRepository.claimDueProfile()
-      if (!profile) break
-      const now = new Date()
-      const requested = profile.qualityEnabled
-        && qualityDue(now, profile.countIntervalMinutes, profile.qualityIntervalMinutes)
-      const run = await fruitSamplingRepository.createRun({
-        cameraId: profile.cameraId,
-        fieldId: profile.camera.fieldId,
-        marketId: profile.camera.marketId,
-        boothId: profile.camera.boothId,
-        trigger: 'SCHEDULED',
-        status: 'RUNNING',
-        scheduledFor: profile.lastScheduledAt ?? now,
-        startedAt: now,
-        countIntervalMinutes: profile.countIntervalMinutes,
-        qualityRequested: requested,
-      })
-      const outcome = await executeSamplingRun(run.id, profile, {
-        qualityRequested: requested,
-        trigger: 'SCHEDULED',
-      })
-      results.push({ cameraId: profile.cameraId, ...outcome })
-    }
-    if (results.length > 0) logger.info({ results }, 'fruit sampling tick finished')
-    return results
-  },
-
+  /**
+   * Manual "sample now". This only writes a QUEUED run row; the backend
+   * scheduler claims it with a reserved slot. The request never waits for a
+   * model, so a manual run cannot block or time out a web process.
+   */
   async runNow(userId: string, role: Role, cameraId: string) {
     const camera = await cameraService.getById(cameraId)
     if (!camera) throw new Error('دوربین یافت نشد')
@@ -268,16 +278,114 @@ export const fruitSamplingService = {
       marketId: profile.camera.marketId,
       boothId: profile.camera.boothId,
       trigger: 'MANUAL',
-      status: 'RUNNING',
+      status: 'QUEUED',
       scheduledFor: now,
-      startedAt: now,
+      startedAt: null,
       countIntervalMinutes: profile.countIntervalMinutes,
       qualityRequested: profile.qualityEnabled,
     })
-    return executeSamplingRun(run.id, profile, {
-      qualityRequested: profile.qualityEnabled,
-      trigger: 'MANUAL',
+    return { ok: true, queued: true, runId: run.id, status: run.status }
+  },
+
+  /**
+   * Finalize a run the backend worker executed. Prisma stays owned here: the
+   * worker posts the two stage payloads, this method writes the run, measurement
+   * and quality rows once. A repeated post is idempotent.
+   */
+  async finalizeRun(runId: string, input: FruitRunFinishDto) {
+    const run = await db.fruitSamplingRun.findUnique({
+      where: { id: runId },
+      include: { camera: { select: { id: true, fieldId: true, marketId: true, boothId: true } } },
     })
+    if (!run) throw new Error('اجرای نمونه‌برداری یافت نشد')
+    if (run.finishedAt) return { ok: true, runId, idempotent: true }
+
+    const profile = await fruitSamplingRepository.findProfile(run.cameraId)
+    const target = {
+      cameraId: run.cameraId,
+      fieldId: run.fieldId ?? run.camera.fieldId,
+      marketId: run.marketId ?? run.camera.marketId,
+      boothId: run.boothId ?? run.camera.boothId,
+    }
+    const finishedAt = new Date(input.finishedAt)
+    const count = input.count ?? null
+    const processedFrames = Number(count?.processed_frames ?? 0)
+    const totalObservations = Number(count?.total_observations ?? 0)
+    const fruitCount = typeof count?.fruit_count === 'number' ? count.fruit_count : null
+    const sizeStatistics = (count?.size_statistics ?? null) as unknown as
+      | NonNullable<CreateMeasurementRunDto['sizeStatistics']>
+      | null
+    let measurementRunId: string | null = null
+    let qualityAssessmentId: string | null = null
+    let qualityError = input.error
+
+    if (count) {
+      const rawJobId = String(count.service_job_id ?? run.id)
+      const serviceJobId = rawJobId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || run.id
+      const sizes = (sizeStatistics as unknown as RunSizeStatistics | null) ?? null
+      const measurement = await analysisRecordService.recordMeasurementRun(
+        SYSTEM_ACTOR,
+        target,
+        {
+          cameraId: run.cameraId,
+          serviceJobId,
+          source: 'LIVE',
+          processingMode: 'interval',
+          palletType: profile?.palletType ?? null,
+          processedFrames,
+          totalFruitObservations: totalObservations,
+          lastFruitCount: fruitCount,
+          avgWidthMm: sizes?.width_mm?.mean ?? null,
+          avgLengthMm: sizes?.length_mm?.mean ?? null,
+          avgDiameterMm: sizes?.diameter_mm?.mean ?? null,
+          sizeStatistics,
+        },
+      )
+      measurementRunId = measurement.id
+    }
+
+    if (input.quality) {
+      const parsed = fruitQualityResultSchema.safeParse(input.quality)
+      if (parsed.success) {
+        const record = await analysisRecordService.recordQualitySafely({
+          actor: SYSTEM_ACTOR,
+          source: 'LIVE',
+          target,
+          result: parsed.data,
+        })
+        qualityAssessmentId = record?.id ?? null
+      } else {
+        qualityError = 'ساختار نتیجه کیفیت معتبر نیست'
+        logger.warn({ runId }, 'backend quality payload failed validation')
+      }
+    }
+
+    const status = input.status === 'SUCCEEDED' && count ? 'SUCCEEDED' : 'FAILED'
+    const error = status === 'FAILED'
+      ? (input.error ?? 'اجرای نمونه‌برداری ناموفق بود').slice(0, 2000)
+      : (qualityError ?? null)
+
+    await fruitSamplingRepository.finishRun(runId, {
+      status,
+      finishedAt,
+      measurementMode: count?.measurement_mode ?? null,
+      fruitCount,
+      processedFrames,
+      totalFruitObservations: totalObservations,
+      sizeStatistics: sizeStatistics
+        ? (sizeStatistics as unknown as Prisma.InputJsonValue)
+        : undefined,
+      measurementRunId,
+      qualityAssessmentId,
+      previewUrl: count?.preview_url ?? null,
+      error,
+    })
+    if (status === 'SUCCEEDED') {
+      await fruitSamplingRepository.markProfileSuccess(run.cameraId)
+    } else {
+      await fruitSamplingRepository.markProfileFailure(run.cameraId, error ?? '')
+    }
+    return { ok: status === 'SUCCEEDED', runId, measurementRunId, qualityAssessmentId }
   },
 
   async report(userId: string, role: Role, query: FruitSamplingReportQuery) {
