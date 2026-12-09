@@ -5,12 +5,17 @@ import { canAccessRoute } from '@/lib/nav-permissions'
 import type { Role } from '@/lib/permissions'
 
 const PUBLIC_PATHS = ['/login']
+// Service-to-service callbacks authenticate with their own shared-secret
+// handler (e.g. x-sampling-secret), not a browser session. The handler rejects
+// a missing or empty secret, so exempting the path here adds no open endpoint.
+const SECRET_AUTH_PATHS = ['/api/internal/']
 
 export default auth((req: NextRequest & { auth: { user?: { role?: string } } | null }) => {
   const { pathname } = req.nextUrl
-  const isPublic = PUBLIC_PATHS.some((p) => pathname.startsWith(p))
+  const isSecretAuth = SECRET_AUTH_PATHS.some((p) => pathname.startsWith(p))
+  const isPublic = PUBLIC_PATHS.some((p) => pathname.startsWith(p)) || isSecretAuth
 
-  if (!req.auth && pathname.startsWith('/api/')) {
+  if (!req.auth && pathname.startsWith('/api/') && !isSecretAuth) {
     // fetch() callers expect JSON, not a redirect to the HTML login page.
     return NextResponse.json({ error: 'Unauthorized', code: 'UNAUTHORIZED' }, { status: 401 })
   }
