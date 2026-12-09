@@ -98,6 +98,16 @@ interface QualityAggregate {
   grades: Record<string, number>
 }
 
+interface CameraSample {
+  at: string
+  fruitCount: number | null
+  freshnessScore: number | null
+  grade: string | null
+  measurementMode: string | null
+  status: FruitSamplingStatus
+  previewUrl: string | null
+}
+
 interface CameraReport {
   cameraId: string
   cameraName: string
@@ -106,15 +116,9 @@ interface CameraReport {
   qualityIntervalMinutes: number
   qualityEnabled: boolean
   primaryForZone: boolean
-  latest: {
-    at: string
-    fruitCount: number | null
-    freshnessScore: number | null
-    grade: string | null
-    measurementMode: string | null
-    status: FruitSamplingStatus
-    previewUrl: string | null
-  } | null
+  latest: CameraSample | null
+  /** Last successful samples, newest first, capped for the per-camera preview. */
+  recent: CameraSample[]
   counts: { samples: number; latest: number | null; mean: number | null; median: number | null; min: number | null; max: number | null }
   size: RunSizeStatistics | null
   quality: QualityAggregate
@@ -424,6 +428,15 @@ export const fruitSamplingService = {
       const countRuns = succeeded.filter(run => typeof run.fruitCount === 'number')
       const counts = countRuns.map(run => run.fruitCount as number)
       const latest = succeeded[0] ?? null
+      const recent = succeeded.slice(0, 3).map<CameraSample>(run => ({
+        at: run.scheduledFor.toISOString(),
+        fruitCount: run.fruitCount,
+        freshnessScore: run.qualityAssessment?.freshnessScore ?? null,
+        grade: run.qualityAssessment?.grade ?? null,
+        measurementMode: run.measurementMode,
+        status: run.status,
+        previewUrl: run.previewUrl,
+      }))
       const assessments = succeeded
         .map(run => run.qualityAssessment)
         .filter((item): item is NonNullable<typeof item> => item !== null)
@@ -454,17 +467,8 @@ export const fruitSamplingService = {
         qualityIntervalMinutes: profile.qualityIntervalMinutes,
         qualityEnabled: profile.qualityEnabled,
         primaryForZone: profile.primaryForZone,
-        latest: latest
-          ? {
-              at: latest.scheduledFor.toISOString(),
-              fruitCount: latest.fruitCount,
-              freshnessScore: latest.qualityAssessment?.freshnessScore ?? null,
-              grade: latest.qualityAssessment?.grade ?? null,
-              measurementMode: latest.measurementMode,
-              status: latest.status,
-              previewUrl: latest.previewUrl,
-            }
-          : null,
+        latest: recent[0] ?? null,
+        recent,
         counts: {
           samples: counts.length,
           latest: latest?.fruitCount ?? null,

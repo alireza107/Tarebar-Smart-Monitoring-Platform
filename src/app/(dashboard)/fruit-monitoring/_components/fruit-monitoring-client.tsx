@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { useSession } from 'next-auth/react'
-import { AlertTriangle, Apple, CalendarRange, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
+import { AlertTriangle, Apple, CalendarRange, Camera, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
 import { GlobalFilterBar } from '@/components/management/global-filter-bar'
 import { EmptyAnalytics, Panel } from '@/components/management/analytics-ui'
 import { useTokenizedUrl } from '@/hooks/use-tokenized-url'
@@ -21,6 +21,15 @@ interface SizeSummary {
   p90: number
 }
 
+interface CameraSample {
+  at: string
+  fruitCount: number | null
+  freshnessScore: number | null
+  grade: string | null
+  measurementMode: string | null
+  previewUrl: string | null
+}
+
 interface CameraReport {
   cameraId: string
   cameraName: string
@@ -33,14 +42,9 @@ interface CameraReport {
   qualityIntervalMinutes: number
   qualityEnabled: boolean
   primaryForZone: boolean
-  latest: {
-    at: string
-    fruitCount: number | null
-    freshnessScore: number | null
-    grade: string | null
-    measurementMode: string | null
-    previewUrl: string | null
-  } | null
+  latest: CameraSample | null
+  /** Last successful samples, newest first. */
+  recent: CameraSample[]
   counts: { samples: number; latest: number | null; mean: number | null; median: number | null; min: number | null; max: number | null }
   size: { diameter_mm: SizeSummary | null } | null
   quality: {
@@ -121,6 +125,22 @@ function place(camera: CameraReport): string {
     .join(' · ') || 'بدون مکان'
 }
 
+const GRADE_LABELS: Record<string, string> = {
+  A: 'درجه یک',
+  B: 'درجه دو',
+  C: 'درجه سه',
+  D: 'نامرغوب',
+}
+
+function gradeLabel(grade: string | null): string | null {
+  if (!grade) return null
+  return GRADE_LABELS[grade] ?? grade
+}
+
+function modeLabel(mode: string | null): string {
+  return mode === 'estimated' ? 'اندازه تخمینی' : mode === 'calibrated' ? 'اندازه کالیبره' : '—'
+}
+
 function Metric({ title, value, suffix, icon: Icon }: { title: string; value: string; suffix?: string; icon: typeof Apple }) {
   return (
     <article className="rounded-xl border bg-card p-4 shadow-sm">
@@ -182,25 +202,36 @@ function NextJobClock({ nextDueAt, intervalMinutes }: { nextDueAt: string | null
 }
 
 /** One annotated frame from the latest sampling run, with every detected fruit. */
-function RunPreview({ url }: { url: string | null }) {
+function RunPreview({ url, size = 'sm' }: { url: string | null; size?: 'sm' | 'md' }) {
   const fullUrl = url ? (url.startsWith('http') ? url : `${FRUIT_API_BASE}${url}`) : null
   const src = useTokenizedUrl(fullUrl)
   if (!url || !src) return null
   return (
-    <a href={src} target="_blank" rel="noreferrer" className="mt-2 block w-fit">
+    <a href={src} target="_blank" rel="noreferrer" className={`mt-2 block ${size === 'md' ? 'w-full' : 'w-fit'}`}>
       <img
         src={src}
         alt="پیش‌نمایش میوه‌های شناسایی‌شده"
-        className="h-16 w-24 rounded border object-cover"
+        className={`rounded border object-cover ${size === 'md' ? 'h-24 w-full' : 'h-16 w-24'}`}
         loading="lazy"
       />
     </a>
   )
 }
 
+/** Small labelled block inside the selected camera card. */
+function InfoTile({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg border bg-muted/20 p-3 text-xs">
+      <p className="text-[11px] text-muted-foreground">{label}</p>
+      <div className="mt-1.5 space-y-0.5">{children}</div>
+    </div>
+  )
+}
+
 export function FruitMonitoringClient() {
   const { data: session } = useSession()
   const filters = useManagementFilters()
+  const [cameraIndex, setCameraIndex] = useState(0)
   const canConfigure = session?.user.role === 'ORG_ADMIN' || session?.user.role === 'FIELD_MANAGER'
   const query = useMemo(() => {
     const params = new URLSearchParams({ locationType: filters.locationType, from: filters.from, to: filters.to })
@@ -216,6 +247,9 @@ export function FruitMonitoringClient() {
   })
   const data = report.data?.data
   const size = data?.summary.sizes?.diameter_mm
+  const cameras = data?.cameras ?? []
+  const selectedIndex = Math.min(cameraIndex, Math.max(0, cameras.length - 1))
+  const camera = cameras[selectedIndex]
 
   return (
     <div className="space-y-5">
@@ -268,70 +302,107 @@ export function FruitMonitoringClient() {
             </article>
           </div>
 
-          <Panel title="گزارش هر دوربین" description={`بازه ${data.range.from} تا ${data.range.to} · شمارش‌ها نمونه هستند و جمع زده نمی‌شوند`} action={<CalendarRange className="size-4 text-muted-foreground" />}>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[72rem] text-right text-xs">
-                <thead className="border-b text-muted-foreground">
-                  <tr>
-                    <th className="p-2 font-medium">دوربین / مکان</th>
-                    <th className="p-2 font-medium">آخرین نمونه</th>
-                    <th className="p-2 font-medium">نمونه بعدی</th>
-                    <th className="p-2 font-medium">شمارش بازه (میانه / کمینه–بیشینه)</th>
-                    <th className="p-2 font-medium">قطر میوه (میانه / میانگین)</th>
-                    <th className="p-2 font-medium">کیفیت وزنی</th>
-                    <th className="p-2 font-medium">پوشش</th>
-                    <th className="p-2 font-medium">هشدار</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.cameras.map(camera => (
-                    <tr key={camera.cameraId} className="border-b last:border-0 align-top">
-                      <td className="p-2">
-                        <p className="font-medium">{camera.cameraName}</p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">{place(camera)}</p>
-                        {!camera.primaryForZone && <p className="mt-1 text-[10px] text-amber-700">در جمع کل محاسبه نمی‌شود</p>}
-                      </td>
-                      <td className="p-2">
-                        {camera.latest ? <>
-                          <p className="font-medium">{number(camera.latest.fruitCount)} میوه</p>
-                          <p className="mt-0.5 text-[11px] text-muted-foreground">{dateTime(camera.latest.at)}</p>
-                          <p className="text-[11px] text-muted-foreground">{camera.latest.measurementMode === 'estimated' ? 'اندازه تخمینی' : camera.latest.measurementMode === 'calibrated' ? 'اندازه کالیبره' : '—'}</p>
-                          <RunPreview url={camera.latest.previewUrl} />
-                        </> : <span className="text-muted-foreground">بدون داده</span>}
-                      </td>
-                      <td className="p-2">
-                        <NextJobClock nextDueAt={camera.nextDueAt} intervalMinutes={camera.countIntervalMinutes} />
-                        <p className="mt-1 text-[11px] text-muted-foreground">هر {number(camera.countIntervalMinutes)} دقیقه</p>
-                      </td>
-                      <td className="p-2">
-                        <p className="font-medium">{number(camera.counts.median)}</p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">{number(camera.counts.min)} تا {number(camera.counts.max)} · {number(camera.counts.samples)} نمونه</p>
-                      </td>
-                      <td className="p-2">
-                        <p className="font-medium">{number(camera.size?.diameter_mm?.median, 1)} / {number(camera.size?.diameter_mm?.mean, 1)} میلی‌متر</p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">P10 {number(camera.size?.diameter_mm?.p10, 1)} · P90 {number(camera.size?.diameter_mm?.p90, 1)}</p>
-                      </td>
-                      <td className="p-2">
-                        <p className="font-medium">{number(camera.quality.freshnessScore, 1)} / ۱۰۰</p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">تازه {number(camera.quality.freshPercent, 1)}٪ · خراب {number(camera.quality.rottenPercent, 1)}٪</p>
-                        <p className="text-[11px] text-muted-foreground">{number(camera.quality.samples)} ارزیابی</p>
-                      </td>
-                      <td className="p-2">
-                        <p className="font-medium">شمارش {number(camera.coverage.countPercent, 1)}٪</p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">کیفیت {camera.qualityEnabled ? `${number(camera.coverage.qualityPercent, 1)}٪` : 'غیرفعال'}</p>
-                      </td>
-                      <td className="p-2">
-                        {camera.flags.length > 0 ? <div className="flex flex-wrap gap-1">{camera.flags.map(flag => <span key={flag} className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-900">{flag}</span>)}</div> : <span className="text-emerald-700">سالم</span>}
-                      </td>
-                    </tr>
-                  ))}
-                  {data.cameras.length === 0 && <tr><td colSpan={8} className="p-6 text-center text-muted-foreground">دوربینی برای این فیلتر تنظیم نشده است.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-            <p className="mt-3 rounded-lg border bg-muted/30 p-3 text-[11px] leading-6 text-muted-foreground">
-              «شمارش بازه» میانه و دامنه نمونه‌های همان پالت در طول زمان است، نه تعداد میوه‌های یکتای فروخته‌شده. برای جلوگیری از شمارش تکراری، از هر دوربین فقط آخرین نمونه در جمع کل استفاده می‌شود. اندازه‌ها از همه میوه‌های مشاهده‌شده در نمونه‌های موفق و کیفیت بر اساس تعداد میوه ارزیابی‌شده وزن‌دهی شده است.
-            </p>
+          <Panel title="گزارش هر دوربین" description={`بازه ${data.range.from} تا ${data.range.to} · دوربین را با نوار لغزنده انتخاب کنید · ۳ نمونه آخر نمایش داده می‌شود`} action={<CalendarRange className="size-4 text-muted-foreground" />}>
+            {cameras.length === 0 || !camera ? <EmptyAnalytics label="دوربینی برای این فیلتر تنظیم نشده است." /> : (
+              <div className="space-y-4">
+                <div className="rounded-xl border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <Camera className="size-4 text-muted-foreground" />
+                      {camera.cameraName}
+                      <span className="font-normal text-muted-foreground">· {place(camera)}</span>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">دوربین {number(selectedIndex + 1)} از {number(cameras.length)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, cameras.length - 1)}
+                    step={1}
+                    value={selectedIndex}
+                    onChange={event => setCameraIndex(Number(event.target.value))}
+                    aria-label="انتخاب دوربین"
+                    className="mt-3 w-full cursor-pointer accent-primary"
+                  />
+                  <div className="mt-1 flex justify-between text-[10px] text-muted-foreground">
+                    <span>{cameras[0].cameraName}</span>
+                    <span>{cameras[cameras.length - 1].cameraName}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1">
+                  {!camera.primaryForZone && <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-900">در جمع کل محاسبه نمی‌شود</span>}
+                  {camera.flags.length > 0
+                    ? camera.flags.map(flag => <span key={flag} className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-900">{flag}</span>)
+                    : <span className="text-[11px] text-emerald-700">سالم</span>}
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                  <InfoTile label="آخرین نمونه">
+                    {camera.latest ? <>
+                      <p className="font-medium">{number(camera.latest.fruitCount)} میوه</p>
+                      <p className="text-[11px] text-muted-foreground">{dateTime(camera.latest.at)}</p>
+                      <p className="text-[11px] text-muted-foreground">{modeLabel(camera.latest.measurementMode)}</p>
+                      <RunPreview url={camera.latest.previewUrl} />
+                    </> : <span className="text-muted-foreground">بدون داده</span>}
+                  </InfoTile>
+                  <InfoTile label="نمونه بعدی">
+                    <NextJobClock nextDueAt={camera.nextDueAt} intervalMinutes={camera.countIntervalMinutes} />
+                    <p className="text-[11px] text-muted-foreground">هر {number(camera.countIntervalMinutes)} دقیقه</p>
+                  </InfoTile>
+                  <InfoTile label="شمارش بازه (میانه / کمینه–بیشینه)">
+                    <p className="font-medium">{number(camera.counts.median)}</p>
+                    <p className="text-[11px] text-muted-foreground">{number(camera.counts.min)} تا {number(camera.counts.max)} · {number(camera.counts.samples)} نمونه</p>
+                  </InfoTile>
+                  <InfoTile label="قطر میوه (میانه / میانگین)">
+                    <p className="font-medium">{number(camera.size?.diameter_mm?.median, 1)} / {number(camera.size?.diameter_mm?.mean, 1)} میلی‌متر</p>
+                    <p className="text-[11px] text-muted-foreground">P10 {number(camera.size?.diameter_mm?.p10, 1)} · P90 {number(camera.size?.diameter_mm?.p90, 1)}</p>
+                  </InfoTile>
+                  <InfoTile label="کیفیت وزنی">
+                    <p className="font-medium">{number(camera.quality.freshnessScore, 1)} / ۱۰۰</p>
+                    <p className="text-[11px] text-muted-foreground">تازه {number(camera.quality.freshPercent, 1)}٪ · خراب {number(camera.quality.rottenPercent, 1)}٪</p>
+                    <p className="text-[11px] text-muted-foreground">{number(camera.quality.samples)} ارزیابی</p>
+                  </InfoTile>
+                  <InfoTile label="پوشش">
+                    <p className="font-medium">شمارش {number(camera.coverage.countPercent, 1)}٪</p>
+                    <p className="text-[11px] text-muted-foreground">کیفیت {camera.qualityEnabled ? `${number(camera.coverage.qualityPercent, 1)}٪` : 'غیرفعال'}</p>
+                  </InfoTile>
+                </div>
+
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium">۳ نمونه آخر این دوربین</p>
+                    <p className="text-[11px] text-muted-foreground">فقط نمونه‌های موفق، از جدید به قدیم</p>
+                  </div>
+                  {camera.recent.length === 0 ? <EmptyAnalytics label="در این بازه نمونه موفق ثبت نشده است." /> : (
+                    <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                      {camera.recent.map((sample, index) => (
+                        <article key={`${sample.at}-${index}`} className="rounded-lg border bg-muted/20 p-2.5">
+                          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                            <span>{index === 0 ? 'جدیدترین' : `${number(index + 1)} از آخر`}</span>
+                            <span>{dateTime(sample.at)}</span>
+                          </div>
+                          <div className="mt-1.5 flex items-baseline gap-1">
+                            <p className="text-lg font-bold">{number(sample.fruitCount)}</p>
+                            <span className="text-[11px] text-muted-foreground">میوه</span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            تازگی {number(sample.freshnessScore, 1)} / ۱۰۰
+                            {gradeLabel(sample.grade) ? ` · ${gradeLabel(sample.grade)}` : ''}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">{modeLabel(sample.measurementMode)}</p>
+                          <RunPreview url={sample.previewUrl} size="md" />
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <p className="rounded-lg border bg-muted/30 p-3 text-[11px] leading-6 text-muted-foreground">
+                  «شمارش بازه» میانه و دامنه نمونه‌های همان پالت در طول زمان است، نه تعداد میوه‌های یکتای فروخته‌شده. برای جلوگیری از شمارش تکراری، از هر دوربین فقط آخرین نمونه در جمع کل استفاده می‌شود. اندازه‌ها از همه میوه‌های مشاهده‌شده در نمونه‌های موفق و کیفیت بر اساس تعداد میوه ارزیابی‌شده وزن‌دهی شده است.
+                </p>
+              </div>
+            )}
           </Panel>
         </>
       )}
