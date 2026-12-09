@@ -69,7 +69,9 @@ frontend uses Next.js hot reload; video-analytics runs uvicorn `--reload`.
 Default admin account: **username** `admin` · **password** `Admin@1234`
 
 See [Live-Cameras-MediaMTX.md](docs/Live-Cameras-MediaMTX.md) for Larix,
-WebRTC, RTSP/IP-camera, firewall, and live-CV setup.
+WebRTC, RTSP/IP-camera, firewall, and live-CV setup. See
+[Camera-Connection-Guide.md](docs/Camera-Connection-Guide.md) for every
+connection scenario, remote-server ports, VPN/NAT options, and troubleshooting.
 
 ### Host-side Next.js (database in Docker)
 

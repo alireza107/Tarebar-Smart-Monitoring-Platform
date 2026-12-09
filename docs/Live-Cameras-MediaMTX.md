@@ -1,5 +1,9 @@
 # Live cameras with MediaMTX
 
+For LAN, VPN, NAT, public-server, and remote-camera scenarios with the exact
+ports and firewall rules, see
+[Camera-Connection-Guide.md](Camera-Connection-Guide.md).
+
 MediaMTX is the protocol boundary for live cameras. The platform stores and
 hands the CV service one normalized RTSP URL; browser playback is derived from
 the same path through WebRTC/WHEP, with low-latency HLS as a fallback.
