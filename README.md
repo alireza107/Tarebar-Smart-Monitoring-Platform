@@ -135,6 +135,9 @@ frontend release (`NEXT_PUBLIC_*` values are baked in at image build time):
 | `FRUIT_PIPELINE_LEGACY_DASHBOARD` | Set to `true` to restore the archived frame/tracker-oriented fruit-analysis controls; defaults to the interval SAM dashboard |
 | `NEXT_PUBLIC_MEDIAMTX_WEBRTC_URL` | Public MediaMTX WebRTC URL |
 | `NEXT_PUBLIC_MEDIAMTX_HLS_URL` | Public MediaMTX HLS URL |
+| `MEDIAMTX_API_URL` | Server-side MediaMTX Control API URL used to add/edit/delete camera paths |
+| `MEDIAMTX_RTSP_URL` | Internal RTSP base stored on cameras (for example `rtsp://mediamtx:8554`) |
+| `CAMERA_PATH_SYNC_ON_STARTUP` | Set to `false` to disable re-applying managed paths after app start |
 
 Local Docker Compose still uses `.env.dev` and source builds. Required local
 variables are documented in `.env.example`.
@@ -214,6 +217,8 @@ Scope enforcement (own field / own market only) is applied in the service layer.
 | `/api/users/[id]` | GET · PATCH · DELETE |
 | `/api/cameras` | GET · POST |
 | `/api/cameras/[id]` | GET · PATCH · DELETE |
+| `/api/cameras/import` | POST — bulk JSON/CSV camera import; provisions MediaMTX paths |
+| `/api/cameras/sync-mediamtx` | POST — re-apply stored camera paths after a MediaMTX restart |
 | `/api/dashboard/stats` | GET |
 | `/api/reports` | GET |
 | `/api/reports/executive` | GET — executive report of a field, market or booth for a period |

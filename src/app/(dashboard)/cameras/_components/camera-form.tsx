@@ -8,14 +8,41 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
-const cameraFormSchema = z.object({
-  name: z.string().min(1, 'نام دوربین الزامی است').max(100),
-  streamUrl: z.string().url('آدرس استریم نامعتبر است').optional().or(z.literal('')),
-  status: z.enum(['ONLINE', 'OFFLINE', 'UNKNOWN']),
-  fieldId: z.string().optional().or(z.literal('')),
-  marketId: z.string().optional().or(z.literal('')),
-  boothId: z.string().optional().or(z.literal('')),
-})
+const pathPattern = /^[A-Za-z0-9._~/-]+$/
+
+const cameraFormSchema = z
+  .object({
+    name: z.string().min(1, 'نام دوربین الزامی است').max(100),
+    sourceType: z.enum(['PUSH', 'RTSP']),
+    path: z
+      .string()
+      .max(200)
+      .refine(value => !value || pathPattern.test(value), {
+        message: 'فقط حروف لاتین، رقم، خط تیره، نقطه و اسلش مجاز است',
+      }),
+    sourceUrl: z.string().max(2_000),
+    sourceOnDemand: z.boolean(),
+    status: z.enum(['ONLINE', 'OFFLINE', 'UNKNOWN']),
+    fieldId: z.string().optional().or(z.literal('')),
+    marketId: z.string().optional().or(z.literal('')),
+    boothId: z.string().optional().or(z.literal('')),
+  })
+  .superRefine((data, ctx) => {
+    if (data.sourceType === 'RTSP' && !data.sourceUrl.trim()) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['sourceUrl'],
+        message: 'برای دوربین RTSP، آدرس دوربین الزامی است',
+      })
+    }
+    if (data.sourceUrl.trim() && !/^rtsps?:\/\//i.test(data.sourceUrl.trim())) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['sourceUrl'],
+        message: 'آدرس دوربین باید با rtsp:// یا rtsps:// شروع شود',
+      })
+    }
+  })
 
 export type CameraFormValues = z.infer<typeof cameraFormSchema>
 
@@ -34,10 +61,19 @@ interface CameraFormProps {
 }
 
 export function CameraForm({ defaultValues, onSubmit, onCancel, isPending, submitLabel = 'ذخیره' }: CameraFormProps) {
-  const { register, handleSubmit, formState: { errors } } = useForm<CameraFormValues>({
+  const { register, handleSubmit, watch, formState: { errors } } = useForm<CameraFormValues>({
     resolver: zodResolver(cameraFormSchema),
-    defaultValues: { status: 'UNKNOWN', ...defaultValues },
+    defaultValues: {
+      sourceType: 'PUSH',
+      path: '',
+      sourceUrl: '',
+      sourceOnDemand: true,
+      status: 'UNKNOWN',
+      ...defaultValues,
+    },
   })
+
+  const sourceType = watch('sourceType')
 
   const { data: fields = [] } = useQuery<{ id: string; name: string }[]>({
     queryKey: ['fields-select'],
@@ -63,13 +99,53 @@ export function CameraForm({ defaultValues, onSubmit, onCancel, isPending, submi
       </div>
 
       <div className="space-y-1">
-        <Label htmlFor="streamUrl">آدرس RTSP پردازش (اختیاری)</Label>
-        <Input id="streamUrl" {...register('streamUrl')} placeholder="rtsp://mediamtx:8554/mobile-1" dir="ltr" />
-        {errors.streamUrl && <p className="text-sm text-red-500">{errors.streamUrl.message}</p>}
+        <Label htmlFor="sourceType">نوع اتصال</Label>
+        <select
+          id="sourceType"
+          {...register('sourceType')}
+          className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring"
+        >
+          <option value="PUSH">موبایل / Larix — گوشی به سرور انتشار می‌دهد</option>
+          <option value="RTSP">دوربین IP / RTSP — سرور از دوربین می‌خواند</option>
+        </select>
+      </div>
+
+      {sourceType === 'RTSP' && (
+        <div className="space-y-1">
+          <Label htmlFor="sourceUrl">آدرس RTSP دوربین</Label>
+          <Input
+            id="sourceUrl"
+            {...register('sourceUrl')}
+            placeholder="rtsp://admin:password@192.168.5.34:554/Streaming/Channels/101"
+            dir="ltr"
+          />
+          {errors.sourceUrl && <p className="text-sm text-red-500">{errors.sourceUrl.message}</p>}
+          <p className="text-xs text-muted-foreground">
+            نام کاربری و رمز عبور داخل آدرس قرار می‌گیرد و فقط برای مدیران قابل ویرایش نمایش داده می‌شود.
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-1">
+        <Label htmlFor="path">مسیر استریم در MediaMTX (اختیاری)</Label>
+        <Input
+          id="path"
+          {...register('path')}
+          placeholder={sourceType === 'PUSH' ? 'live/entrance-1' : 'live/camera-1'}
+          dir="ltr"
+        />
+        {errors.path && <p className="text-sm text-red-500">{errors.path.message}</p>}
         <p className="text-xs text-muted-foreground">
-          برای Larix مسیر MediaMTX را وارد کنید؛ همین آدرس بدون تغییر به سرویس تحلیل تصویر داده می‌شود.
+          اگر خالی بماند از نام دوربین ساخته می‌شود. همین مسیر در Larix و آدرس پردازش استفاده می‌شود.
         </p>
       </div>
+
+      {sourceType === 'RTSP' && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" {...register('sourceOnDemand')} className="size-4" />
+          اتصال به دوربین فقط هنگام درخواست (On-demand)
+        </label>
+      )}
 
       <div className="space-y-1">
         <Label htmlFor="status">وضعیت</Label>

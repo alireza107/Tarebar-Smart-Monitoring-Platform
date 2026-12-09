@@ -1,10 +1,15 @@
 export type CameraStatus = 'ONLINE' | 'OFFLINE' | 'UNKNOWN'
+export type CameraSourceType = 'PUSH' | 'RTSP'
 
 export interface Camera {
   id: string
   name: string
   streamUrl: string | null
   status: CameraStatus
+  sourceType: CameraSourceType
+  sourceUrl: string | null
+  mediamtxPath: string | null
+  sourceOnDemand: boolean
   fieldId: string | null
   marketId: string | null
   boothId: string | null

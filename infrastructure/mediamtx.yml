@@ -2,12 +2,29 @@
 #
 # Mobile publishers (Larix) push RTMP/RTSP to a named path. The dashboard reads
 # the same path with WebRTC (WHEP), while the CV service always reads it through
-# RTSP. Future IP cameras can either publish to a path or be proxied by adding a
-# path with an RTSP `source` through the MediaMTX Control API.
+# RTSP. The dashboard adds/edits/removes camera paths through the MediaMTX
+# Control API, so this file only needs the global settings and `all_others`.
+# API changes are in-memory: the dashboard re-applies managed paths after start
+# (and has a manual sync button) to survive a MediaMTX restart.
 logLevel: info
 
 api: true
 apiAddress: :9997
+
+# The dashboard manages camera paths through the Control API. The API port is
+# published to localhost only; Docker-network access still needs the `api`
+# permission for non-localhost client addresses (the backend container).
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+      - action: metrics
+      - action: pprof
 
 rtsp: true
 rtspAddress: :8554

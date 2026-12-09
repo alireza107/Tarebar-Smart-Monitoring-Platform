@@ -18,8 +18,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { toast } from "sonner";
+import { RefreshCw, Upload } from "lucide-react";
 import { CameraForm, type CameraFormValues } from "./camera-form";
+import { CameraImportDialog } from "./camera-import-dialog";
+import { CameraLinksDialog } from "./camera-links-dialog";
 import { ConfirmDeleteDialog } from "@/components/ui/confirm-delete-dialog";
+import { streamPath } from "@/modules/camera/stream";
 import type { Camera } from "@/modules/camera/types";
 import { usePermissions } from "@/hooks/use-permissions";
 
@@ -43,20 +47,32 @@ async function fetchCameras(): Promise<Camera[]> {
   return json.data;
 }
 
-async function createCamera(data: CameraFormValues): Promise<Camera> {
-  const payload = {
-    ...data,
-    streamUrl: data.streamUrl || undefined,
-    fieldId: data.fieldId || undefined,
-    marketId: data.marketId || undefined,
-    boothId: data.boothId || undefined,
+function toPayload(data: CameraFormValues, mode: "create" | "update") {
+  const clearable = mode === "update" ? null : undefined;
+  return {
+    name: data.name,
+    sourceType: data.sourceType,
+    path: data.path.trim() || undefined,
+    sourceUrl:
+      data.sourceType === "RTSP" ? data.sourceUrl.trim() : clearable,
+    sourceOnDemand: data.sourceOnDemand,
+    status: data.status,
+    fieldId: data.fieldId || clearable,
+    marketId: data.marketId || clearable,
+    boothId: data.boothId || clearable,
   };
+}
+
+async function createCamera(data: CameraFormValues): Promise<Camera> {
   const res = await fetch("/api/cameras", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(toPayload(data, "create")),
   });
-  if (!res.ok) throw new Error("خطا در ایجاد دوربین");
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error ?? "خطا در ایجاد دوربین");
+  }
   const json = await res.json();
   return json.data;
 }
@@ -65,20 +81,15 @@ async function updateCamera(
   id: string,
   data: CameraFormValues,
 ): Promise<Camera> {
-  const payload = {
-    name: data.name,
-    streamUrl: data.streamUrl || null,
-    status: data.status,
-    fieldId: data.fieldId || null,
-    marketId: data.marketId || null,
-    boothId: data.boothId || null,
-  };
   const res = await fetch(`/api/cameras/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(toPayload(data, "update")),
   });
-  if (!res.ok) throw new Error("خطا در ویرایش دوربین");
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error ?? "خطا در ویرایش دوربین");
+  }
   const json = await res.json();
   return json.data;
 }
@@ -88,11 +99,20 @@ async function deleteCamera(id: string): Promise<void> {
   if (!res.ok) throw new Error("خطا در حذف دوربین");
 }
 
+async function syncMediaMtxPaths() {
+  const res = await fetch("/api/cameras/sync-mediamtx", { method: "POST" });
+  if (!res.ok) throw new Error("خطا در همگام‌سازی مسیرهای MediaMTX");
+  const json = await res.json();
+  return json.data as { total: number; synced: number; failed: number };
+}
+
 export function CamerasClient() {
   const qc = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<Camera | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Camera | null>(null);
+  const [linksTarget, setLinksTarget] = useState<Camera | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const { can } = usePermissions();
   const canCreate = can("camera", "create");
@@ -106,10 +126,12 @@ export function CamerasClient() {
 
   const createMutation = useMutation({
     mutationFn: createCamera,
-    onSuccess: () => {
+    onSuccess: (camera) => {
       qc.invalidateQueries({ queryKey: ["cameras"] });
       setCreateOpen(false);
       setMutationError(null);
+      setLinksTarget(camera);
+      toast.success("دوربین ایجاد شد");
     },
     onError: (e: Error) => setMutationError(e.message),
   });
@@ -121,6 +143,7 @@ export function CamerasClient() {
       qc.invalidateQueries({ queryKey: ["cameras"] });
       setEditTarget(null);
       setMutationError(null);
+      toast.success("دوربین به‌روزرسانی شد");
     },
     onError: (e: Error) => setMutationError(e.message),
   });
@@ -134,20 +157,54 @@ export function CamerasClient() {
     onError: () => toast.error("خطا در حذف دوربین"),
   });
 
+  const syncMutation = useMutation({
+    mutationFn: syncMediaMtxPaths,
+    onSuccess: (data) => {
+      toast.success(
+        `${data.synced} از ${data.total} مسیر در MediaMTX همگام شد` +
+          (data.failed ? ` · ${data.failed} خطا` : ""),
+      );
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
   return (
     <div className="space-y-4 p-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-bold">دوربین‌ها</h1>
-        {canCreate && (
-          <Button
-            onClick={() => {
-              setCreateOpen(true);
-              setMutationError(null);
-            }}
-          >
-            + افزودن دوربین
-          </Button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {canEdit && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => syncMutation.mutate()}
+              disabled={syncMutation.isPending}
+              title="اعمال دوباره مسیرهای ذخیره‌شده روی MediaMTX (بعد از ری‌استارت)"
+            >
+              <RefreshCw />
+              {syncMutation.isPending ? "در حال همگام‌سازی..." : "همگام‌سازی MediaMTX"}
+            </Button>
+          )}
+          {canCreate && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setImportOpen(true)}
+              >
+                <Upload /> ورود فایل
+              </Button>
+              <Button
+                onClick={() => {
+                  setCreateOpen(true);
+                  setMutationError(null);
+                }}
+              >
+                + افزودن دوربین
+              </Button>
+            </>
+          )}
+        </div>
       </div>
 
       {isLoading ? (
@@ -159,12 +216,13 @@ export function CamerasClient() {
           <TableHeader>
             <TableRow>
               <TableHead>نام</TableHead>
+              <TableHead>نوع</TableHead>
               <TableHead>وضعیت</TableHead>
               <TableHead>مکان</TableHead>
-              <TableHead>آدرس استریم</TableHead>
+              <TableHead>مسیر استریم</TableHead>
               <TableHead>تاریخ ثبت</TableHead>
               {(canEdit || canDelete) && (
-                <TableHead className="w-36">عملیات</TableHead>
+                <TableHead className="w-56">عملیات</TableHead>
               )}
             </TableRow>
           </TableHeader>
@@ -172,9 +230,14 @@ export function CamerasClient() {
             {cameras.map((camera) => {
               const status =
                 statusConfig[camera.status] ?? statusConfig.UNKNOWN;
+              const path =
+                camera.mediamtxPath ?? streamPath(camera.streamUrl) ?? "—";
               return (
                 <TableRow key={camera.id}>
                   <TableCell className="font-medium">{camera.name}</TableCell>
+                  <TableCell className="text-xs">
+                    {camera.sourceType === "RTSP" ? "دوربین IP" : "موبایل / Larix"}
+                  </TableCell>
                   <TableCell>
                     <span
                       className={`rounded-full px-2 py-0.5 text-xs font-medium ${status.className}`}
@@ -187,14 +250,21 @@ export function CamerasClient() {
                     className="max-w-50 truncate text-xs text-gray-500"
                     dir="ltr"
                   >
-                    {camera.streamUrl ?? "—"}
+                    {path}
                   </TableCell>
                   <TableCell>
                     {new Date(camera.createdAt).toLocaleDateString("fa-IR")}
                   </TableCell>
                   {(canEdit || canDelete) && (
                     <TableCell>
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setLinksTarget(camera)}
+                        >
+                          لینک‌ها
+                        </Button>
                         {canEdit && (
                           <Button
                             size="sm"
@@ -230,9 +300,20 @@ export function CamerasClient() {
       <ConfirmDeleteDialog
         open={!!deleteTarget}
         onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
-        description="آیا از حذف این دوربین مطمئن هستید؟ این عملیات قابل بازگشت نیست."
+        description="آیا از حذف این دوربین مطمئن هستید؟ مسیر آن از MediaMTX هم حذف می‌شود."
         isPending={deleteMutation.isPending}
         onConfirm={() => { if (deleteTarget) deleteMutation.mutate(deleteTarget.id); }}
+      />
+
+      <CameraLinksDialog
+        camera={linksTarget}
+        onOpenChange={(open) => { if (!open) setLinksTarget(null); }}
+      />
+
+      <CameraImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        onImported={() => qc.invalidateQueries({ queryKey: ["cameras"] })}
       />
 
       {/* Create dialog */}
@@ -244,7 +325,7 @@ export function CamerasClient() {
             if (!open) setMutationError(null);
           }}
         >
-          <DialogContent>
+          <DialogContent className="max-h-[85vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>افزودن دوربین جدید</DialogTitle>
             </DialogHeader>
@@ -272,7 +353,7 @@ export function CamerasClient() {
             }
           }}
         >
-          <DialogContent>
+          <DialogContent className="max-h-[85vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>ویرایش دوربین</DialogTitle>
             </DialogHeader>
@@ -283,7 +364,13 @@ export function CamerasClient() {
               <CameraForm
                 defaultValues={{
                   name: editTarget.name,
-                  streamUrl: editTarget.streamUrl ?? "",
+                  sourceType: editTarget.sourceType ?? "PUSH",
+                  path:
+                    editTarget.mediamtxPath ??
+                    streamPath(editTarget.streamUrl) ??
+                    "",
+                  sourceUrl: editTarget.sourceUrl ?? "",
+                  sourceOnDemand: editTarget.sourceOnDemand ?? true,
                   status: editTarget.status,
                   fieldId: editTarget.fieldId ?? "",
                   marketId: editTarget.marketId ?? "",

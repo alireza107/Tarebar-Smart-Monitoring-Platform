@@ -21,6 +21,14 @@ enum CameraStatus {
   UNKNOWN
 }
 
+// How the camera reaches MediaMTX:
+//   PUSH: a phone/encoder publishes to a MediaMTX path (e.g. Larix over RTMP).
+//   RTSP: MediaMTX pulls an RTSP source from a real IP camera.
+enum CameraSourceType {
+  PUSH
+  RTSP
+}
+
 enum ScopeType {
   FIELD
   MARKET
@@ -206,8 +214,21 @@ model Booth {
 model Camera {
   id        String       @id @default(cuid())
   name      String
+  // Normalized MediaMTX RTSP URL used by the dashboard and the CV service.
   streamUrl String?
   status    CameraStatus @default(UNKNOWN)
+
+  // Camera provisioning:
+  //  - path is the MediaMTX path (e.g. "live/entrance-1"), managed by the
+  //    dashboard through the MediaMTX Control API.
+  //  - sourceUrl is the original RTSP URL, credentials included, for RTSP
+  //    cameras. It is never sent to roles that cannot edit the camera.
+  //  - sourceOnDemand lets MediaMTX open the real camera only while it is read.
+  sourceType     CameraSourceType @default(PUSH)
+  sourceUrl      String?
+  mediamtxPath   String?          @unique
+  sourceOnDemand Boolean          @default(true)
+
   fieldId   String?
   marketId  String?
   boothId   String?

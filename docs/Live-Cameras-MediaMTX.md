@@ -35,21 +35,23 @@ These `NEXT_PUBLIC_` values are read at runtime in the development container
 (`next dev`). Restart `app` after changing them. Production images bake the
 same variables in at `next build`; a new frontend image is required.
 
-## Larix Broadcaster setup
+## Larix Broadcaster setup (dashboard-managed)
 
 1. Connect the phone and Docker host to the same reachable network.
-2. In Larix, add a new RTMP connection with URL
-   `rtmp://192.168.1.20:1935/mobile-1`.
-3. Select H.264 video. AAC audio is optional. A 1–2 second keyframe interval is
-   recommended; H.265 commonly cannot be decoded by browsers through WebRTC.
-4. Start broadcasting.
-5. In **Cameras**, create a camera with this processing URL when the platform
-   runs in Docker: `rtsp://mediamtx:8554/mobile-1`. For a locally-run Next.js
-   backend, use `rtsp://localhost:8554/mobile-1`.
+2. Open **تنظیمات → منابع دوربین** (page `/cameras`) and click
+   **افزودن دوربین**. Keep the connection type **موبایل / Larix (PUSH)**.
+3. Enter a name. Leave **مسیر استریم** empty to generate a path, or enter one
+   such as `live/mobile-1`.
+4. Save. The **لینک‌ها** dialog shows the exact RTMP URL for Larix, for example
+   `rtmp://192.168.1.20:1935/live/mobile-1`.
+5. Paste that URL into Larix, select H.264 video (AAC audio optional), and start
+   broadcasting. A 1–2 second keyframe interval is recommended; H.265 commonly
+   cannot be decoded by browsers through WebRTC.
 
-The path (`mobile-1`) must match in Larix and the camera record. No stream key
-is needed in this development configuration. Add MediaMTX authentication and
-TLS before exposing ingest to an untrusted network.
+The dashboard creates the MediaMTX path through the Control API and stores the
+matching processing URL, for example `rtsp://mediamtx:8554/live/mobile-1`. No
+manual YAML edit is needed. Add MediaMTX authentication and TLS before exposing
+ingest to an untrusted network.
 
 The monitoring page probes the exact RTSP path every 30 seconds. It reports a
 path without a publisher as offline. The player attempts WebRTC three times,
@@ -94,10 +96,52 @@ Omit `max_frames` for a job that runs until cancelled or until the source ends.
 Configured analytics that need polygons still require camera YAML and are not
 accepted by the JSON stream endpoint yet.
 
-## Replacing the phone with an IP camera
+## Adding a real RTSP/IP camera
 
-Keep the MediaMTX path as the platform-facing URL and make MediaMTX pull the
-real camera. Add a named entry to `infrastructure/mediamtx.yml`:
+In **تنظیمات → منابع دوربین** (`/cameras`), click **افزودن دوربین** and choose
+**دوربین IP / RTSP**. Enter:
+
+- a name;
+- the camera RTSP URL, credentials included, for example
+  `rtsp://admin:Aa123456@192.168.5.34:554/Streaming/Channels/101`;
+- an optional MediaMTX path. Empty means the dashboard generates one;
+- whether MediaMTX should connect on demand.
+
+Save. The dashboard adds a path to MediaMTX with this camera as its `source` and
+stores `rtsp://mediamtx:8554/<path>` as the platform processing URL. The
+dashboard, health check, CV pipeline and WebRTC playback use the same path, so
+they need no extra configuration.
+
+RTSP source credentials are stored on the camera record and returned only to
+roles that may edit cameras. Read-only roles receive `sourceUrl: null`.
+
+### Bulk import
+
+**ورود فایل** accepts a complete JSON or CSV file. Download the sample file from
+the import dialog. CSV columns:
+
+```text
+name,type,path,sourceUrl,sourceOnDemand,field,market,booth,status
+دوربین ورودی,push,live/entrance-1,,true,,,
+دوربین انبار,rtsp,live/warehouse-1,rtsp://admin:pass@192.168.5.34:554/...,true,,,
+```
+
+- `type` is `push` (Larix) or `rtsp`.
+- `sourceUrl` is required for `rtsp`.
+- Location can be given by names (`field`, `market`, `booth`) or ids
+  (`fieldId`, `marketId`, `boothId`). Booth numbers are unique inside a market.
+- A row with an existing `path`, or the same name and location, is updated; other
+  rows are created. Every row succeeds or fails independently and the dialog
+  shows the reason for each failure.
+- Calibration is intentionally not imported: each camera must still be
+  calibrated one by one in **کالیبراسیون دوربین**.
+
+### Manual YAML fallback
+
+The Control API keeps path changes in memory. The dashboard re-applies all
+managed paths on every app start, and the **همگام‌سازی MediaMTX** button does the
+same after a MediaMTX-only restart. If you prefer a static configuration, the old
+manual entry still works:
 
 ```yaml
 paths:
@@ -107,10 +151,8 @@ paths:
   all_others:
 ```
 
-Then store `rtsp://mediamtx:8554/entrance-1` on the Camera record. The dashboard,
-health check, and CV pipeline remain unchanged. Credentials stay in MediaMTX
-configuration instead of being returned by the camera API or rendered in the
-browser.
+Then store `rtsp://mediamtx:8554/entrance-1` on the Camera record. A static path
+is not managed by the dashboard, so deleting that camera will not remove it.
 
 ## Ports and network notes
 

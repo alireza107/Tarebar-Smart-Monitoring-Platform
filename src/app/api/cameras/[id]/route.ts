@@ -3,12 +3,23 @@ import { auth } from '@/lib/auth'
 import { unauthorized, forbidden, notFound, validationError, serverError } from '@/lib/api-responses'
 import { checkPermission, hasPermission, PermissionError } from '@/lib/permissions'
 import { assertCameraScope, ScopeError } from '@/lib/scope-guard'
-import { cameraService } from '@/modules/camera/service'
+import { cameraService, CameraServiceError } from '@/modules/camera/service'
+import { CameraProvisionError } from '@/modules/camera/provision'
 import { updateCameraSchema } from '@/modules/camera/schema'
 import { redactStreamCredentials } from '@/modules/camera/stream'
 import type { Role } from '@/lib/permissions'
 
 type Params = { params: Promise<{ id: string }> }
+
+function serviceErrorResponse(error: CameraServiceError) {
+  if (error.kind === 'conflict') {
+    return NextResponse.json({ error: error.message, code: 'CONFLICT' }, { status: 409 })
+  }
+  if (error.kind === 'upstream') {
+    return NextResponse.json({ error: error.message, code: 'UPSTREAM_ERROR' }, { status: 502 })
+  }
+  return NextResponse.json({ error: error.message, code: 'BAD_REQUEST' }, { status: 400 })
+}
 
 export async function GET(_req: NextRequest, { params }: Params) {
   try {
@@ -22,7 +33,11 @@ export async function GET(_req: NextRequest, { params }: Params) {
     await assertCameraScope(session.user.id, role, camera)
     const data = hasPermission(role, 'camera', 'update')
       ? camera
-      : { ...camera, streamUrl: redactStreamCredentials(camera.streamUrl) }
+      : {
+          ...camera,
+          streamUrl: redactStreamCredentials(camera.streamUrl),
+          sourceUrl: null,
+        }
     return NextResponse.json({ data })
   } catch (e) {
     if (e instanceof PermissionError || e instanceof ScopeError) return forbidden()
@@ -57,6 +72,10 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     return NextResponse.json({ data: camera })
   } catch (e) {
     if (e instanceof PermissionError || e instanceof ScopeError) return forbidden()
+    if (e instanceof CameraServiceError) return serviceErrorResponse(e)
+    if (e instanceof CameraProvisionError) {
+      return NextResponse.json({ error: e.message, code: 'BAD_REQUEST' }, { status: 400 })
+    }
     return serverError()
   }
 }
