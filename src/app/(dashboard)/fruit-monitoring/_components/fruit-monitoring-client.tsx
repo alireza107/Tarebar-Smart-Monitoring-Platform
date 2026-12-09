@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { useSession } from 'next-auth/react'
-import { AlertTriangle, Apple, CalendarRange, Camera, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
+import { AlertTriangle, Apple, CalendarRange, Camera, ChevronDown, Clock, Download, Gauge, Ruler, Settings2, TrendingUp } from 'lucide-react'
 import { GlobalFilterBar } from '@/components/management/global-filter-bar'
 import { EmptyAnalytics, Panel } from '@/components/management/analytics-ui'
 import { useTokenizedUrl } from '@/hooks/use-tokenized-url'
@@ -306,27 +306,27 @@ export function FruitMonitoringClient() {
             {cameras.length === 0 || !camera ? <EmptyAnalytics label="دوربینی برای این فیلتر تنظیم نشده است." /> : (
               <div className="space-y-4">
                 <div className="rounded-xl border bg-muted/20 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 font-medium">
-                      <Camera className="size-4 text-muted-foreground" />
-                      {camera.cameraName}
-                      <span className="font-normal text-muted-foreground">· {place(camera)}</span>
+                  <label className="block space-y-1.5">
+                    <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                      <Camera className="size-3.5" />دوربین
+                    </span>
+                    <div className="relative">
+                      <select
+                        aria-label="انتخاب دوربین"
+                        value={selectedIndex}
+                        onChange={event => setCameraIndex(Number(event.target.value))}
+                        className="h-9 w-full appearance-none rounded-lg border border-input bg-background px-3 pl-8 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring/30"
+                      >
+                        {cameras.map((item, index) => (
+                          <option key={item.cameraId} value={index}>{item.cameraName} · {place(item)}</option>
+                        ))}
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
                     </div>
-                    <span className="text-[11px] text-muted-foreground">دوربین {number(selectedIndex + 1)} از {number(cameras.length)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.max(0, cameras.length - 1)}
-                    step={1}
-                    value={selectedIndex}
-                    onChange={event => setCameraIndex(Number(event.target.value))}
-                    aria-label="انتخاب دوربین"
-                    className="mt-3 w-full cursor-pointer accent-primary"
-                  />
-                  <div className="mt-1 flex justify-between text-[10px] text-muted-foreground">
-                    <span>{cameras[0].cameraName}</span>
-                    <span>{cameras[cameras.length - 1].cameraName}</span>
+                  </label>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>{place(camera)}</span>
+                    <span>دوربین {number(selectedIndex + 1)} از {number(cameras.length)}</span>
                   </div>
                 </div>
 
