@@ -115,6 +115,9 @@ services:
       VIDEO_INSIGHT_LIVE_SAMPLE_INTERVAL_SECONDS: ${VIDEO_INSIGHT_LIVE_SAMPLE_INTERVAL_SECONDS:-0.75}
       VIDEO_INSIGHT_PRELOAD: ${VIDEO_INSIGHT_PRELOAD:-false}
       VIDEO_INSIGHT_AUTO_RELEASE_GPU: ${VIDEO_INSIGHT_AUTO_RELEASE_GPU:-true}
+      # Local weak-GPU switch: one heavy model in VRAM at a time. Default stays
+      # resident, which is the target-server behavior.
+      INFERENCE_RELEASE_POLICY: ${INFERENCE_RELEASE_POLICY:-resident}
       PYTORCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
       SERVICE_AUTH_SECRET: ${SERVICE_AUTH_SECRET:-}
       MEDIAMTX_RTSP_URL: ${MEDIAMTX_INTERNAL_RTSP_URL:-rtsp://mediamtx:8554}
@@ -171,6 +174,8 @@ services:
       FRUIT_PIPELINE_SAM_CHECKPOINT: /models/sam_vit_l_0b3195.pth
       FRUIT_PIPELINE_PRELOAD: ${FRUIT_PIPELINE_PRELOAD:-false}
       FRUIT_PIPELINE_AUTO_RELEASE_GPU: ${FRUIT_PIPELINE_AUTO_RELEASE_GPU:-true}
+      # SAM release after each job, local weak-GPU only. Off by default.
+      FRUIT_PIPELINE_ALLOW_JOB_UNLOAD: ${FRUIT_PIPELINE_ALLOW_JOB_UNLOAD:-false}
       PYTORCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
       SERVICE_AUTH_SECRET: ${SERVICE_AUTH_SECRET:-}
     volumes:
